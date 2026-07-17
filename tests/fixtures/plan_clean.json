@@ -1,0 +1,49 @@
+{
+  "schema": "linux-audit.remediation-plan",
+  "schema_version": "1.0",
+  "generated": "2026-07-17T10:00:00+00:00",
+  "generator": {"tool": "linux-audit", "version": "1.1.0", "build": "2026-07-17.plan-export"},
+  "notes": ["fixture: deliberately clean fleet — must produce ZERO actions"],
+  "summary": {"hosts_total": 2, "hosts_ok": 2, "hosts_failed": 0,
+              "remediation_items": 0, "auto_applicable": 0, "needs_human": 0},
+  "hosts": [
+    {
+      "host": "clean01.example.com",
+      "hostname": "clean01.example.com",
+      "reachable": true,
+      "facts": {"distro": "Red Hat Enterprise Linux 9.3 (Plow)",
+                "os_family": "rhel", "kernel": "Linux 5.14.0-362.el9.x86_64",
+                "arch": "x86_64", "package_manager": "dnf",
+                "ips": ["172.16.4.20"], "uptime": "up 88 days",
+                "reboot_required": false, "selinux": "Enforcing",
+                "apparmor": "absent", "firewall_active": true,
+                "package_count": "712", "updates_pending": 0,
+                "updates_security": 0},
+      "counts": {"cis_pass": 29, "cis_fail": 0, "cis_warn": 0,
+                 "findings_high": 0, "findings_medium": 0, "findings_low": 0,
+                 "remediation_items": 0, "auto_applicable": 0,
+                 "needs_human": 0},
+      "remediation": [],
+      "findings": []
+    },
+    {
+      "host": "clean02.example.com",
+      "hostname": "clean02.example.com",
+      "reachable": true,
+      "facts": {"distro": "Ubuntu 22.04.4 LTS", "os_family": "debian",
+                "kernel": "Linux 5.15.0-101-generic", "arch": "x86_64",
+                "package_manager": "apt", "ips": ["10.0.0.30"],
+                "uptime": "up 5 days", "reboot_required": false,
+                "selinux": "absent", "apparmor": "enabled",
+                "firewall_active": true, "package_count": "1610",
+                "updates_pending": 0, "updates_security": 0},
+      "counts": {"cis_pass": 29, "cis_fail": 0, "cis_warn": 0,
+                 "findings_high": 0, "findings_medium": 0, "findings_low": 0,
+                 "remediation_items": 0, "auto_applicable": 0,
+                 "needs_human": 0},
+      "remediation": [],
+      "findings": []
+    }
+  ],
+  "unreachable": []
+}

@@ -1,0 +1,152 @@
+{
+  "schema": "linux-audit.hardening-result",
+  "schema_version": "1.0",
+  "generated": "2026-07-17T20:02:05+00:00",
+  "generator": {
+    "tool": "linux-harden",
+    "version": "1.0.0",
+    "build": "2026-07-17.initial"
+  },
+  "run_id": "20260717-120000",
+  "mode": "apply",
+  "plan": {
+    "generated": "2026-07-17T10:00:00+00:00",
+    "generator": {
+      "tool": "linux-audit",
+      "version": "1.1.0",
+      "build": "2026-07-17.plan-export"
+    }
+  },
+  "summary": {
+    "hosts_verified": 2,
+    "hosts_unreachable": 0,
+    "items_applied": 3,
+    "items_already_compliant": 0,
+    "items_skipped": 3,
+    "items_failed": 0,
+    "items_reverted": 0,
+    "items_manual": 1,
+    "items_unsupported": 1,
+    "by_status": {
+      "failed": 0,
+      "reverted": 0,
+      "drift_skipped": 0,
+      "unverified_skipped": 0,
+      "skipped": 3,
+      "manual": 1,
+      "unsupported": 1,
+      "applied": 3,
+      "already_compliant": 0
+    }
+  },
+  "hosts": [
+    {
+      "host": "web01.example.com",
+      "reachable": true,
+      "error": null,
+      "items": [
+        {
+          "key": "ssh.max_auth_tries",
+          "check_id": "5.2.4",
+          "title": "SSH: MaxAuthTries <= 4",
+          "action_type": "sshd_config",
+          "disruptive": false,
+          "status": "applied",
+          "detail": null,
+          "prior": "6",
+          "post": "4"
+        },
+        {
+          "key": "ssh.permit_root_login",
+          "check_id": "5.2.1",
+          "title": "SSH: root login disabled",
+          "action_type": "sshd_config",
+          "disruptive": true,
+          "status": "skipped",
+          "detail": "not approved by operator",
+          "prior": "yes",
+          "post": null
+        },
+        {
+          "key": "sysctl.ip_redirects",
+          "check_id": "3.3.1",
+          "title": "ICMP redirects not accepted",
+          "action_type": "sysctl",
+          "disruptive": false,
+          "status": "applied",
+          "detail": null,
+          "prior": "1",
+          "post": "0"
+        },
+        {
+          "key": "login_defs.pass_max_days",
+          "check_id": "5.4.1",
+          "title": "PASS_MAX_DAYS <= 365",
+          "action_type": "login_defs",
+          "disruptive": false,
+          "status": "skipped",
+          "detail": "not approved by operator",
+          "prior": "99999",
+          "post": null
+        },
+        {
+          "key": "files.crontab_mode",
+          "check_id": "6.1.2",
+          "title": "/etc/crontab permissions 600 root:root",
+          "action_type": "file_mode",
+          "disruptive": false,
+          "status": "skipped",
+          "detail": "not approved by operator",
+          "prior": "644 root root",
+          "post": null
+        },
+        {
+          "key": "accounts.uid0_unique",
+          "check_id": "6.2.1",
+          "title": "Only one UID 0 account (root)",
+          "action_type": "manual",
+          "disruptive": true,
+          "status": "manual",
+          "detail": "Investigate every non-root UID 0 account.",
+          "prior": null,
+          "post": null
+        },
+        {
+          "key": "updates.security_pending",
+          "check_id": "1.9",
+          "title": "No pending security updates",
+          "action_type": "package_update",
+          "disruptive": true,
+          "status": "unsupported",
+          "detail": "action type 'package_update' is not executed by linux-harden 1.0.0",
+          "prior": null,
+          "post": null
+        }
+      ]
+    },
+    {
+      "host": "app02.example.com",
+      "reachable": true,
+      "error": null,
+      "items": [
+        {
+          "key": "ssh.max_auth_tries",
+          "check_id": "5.2.4",
+          "title": "SSH: MaxAuthTries <= 4",
+          "action_type": "sshd_config",
+          "disruptive": false,
+          "status": "applied",
+          "detail": null,
+          "prior": "8",
+          "post": "4"
+        }
+      ]
+    }
+  ],
+  "unreachable_at_audit": [
+    {
+      "host": "bad-host.example.com",
+      "error": "ssh: connect to host bad-host.example.com port 22: Connection timed out"
+    }
+  ]
+}
