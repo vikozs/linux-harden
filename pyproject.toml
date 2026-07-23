@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-harden"
-version = "1.0.0"
+version = "1.1.0"
 description = "Interactive fleet hardening from a linux-audit remediation plan. Human-approved, dry-run by default, with local backups and rollback."
 readme = "README.md"
 requires-python = ">=3.9"

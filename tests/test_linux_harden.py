@@ -369,19 +369,45 @@ def test_parse_apply_output():
     assert sec["rc"] == "0"
 
 
-def test_sshd_script_has_the_full_guard():
+# A layered config like the distros actually ship: the Include sits at the
+# TOP, so the drop-in wins over the main file.
+SSHD_FILES = {
+    "/etc/ssh/sshd_config": (
+        "Include /etc/ssh/sshd_config.d/*.conf\n"
+        "\n"
+        "Port 22\n"
+        "PermitRootLogin no\n"
+        "MaxAuthTries=6\n"
+        "\n"
+        "Match User backup\n"
+        "    PermitRootLogin yes\n"),
+    "/etc/ssh/sshd_config.d/01-permitrootlogin.conf": "PermitRootLogin yes\n",
+}
+SSHD_TREE = lh.flatten_sshd_tree(SSHD_FILES)
+
+
+def sshd_edits(keys=("ssh.max_auth_tries",), tree=None, fix_shadowed=False):
     items = [it for it in supported_items(load_broken(), WEB)
-             if it["action"]["type"] == "sshd_config"]
-    script, paths = lh.build_sshd_script(items, "tok123", 90)
+             if it["key"] in keys]
+    return [lh.plan_sshd_edit(it, tree if tree is not None else SSHD_TREE,
+                              fix_shadowed) for it in items]
+
+
+def test_sshd_script_has_the_full_guard():
+    script, paths = lh.build_sshd_script(
+        sshd_edits(("ssh.max_auth_tries", "ssh.permit_root_login")),
+        "tok123", 90)
     assert '"$SSHD" -t' in script          # syntax check before reload
     assert "sleep 90" in script            # watchdog delay
-    assert paths["flag"] in script and paths["backup"] in script
+    assert paths["flag"] in script
+    assert all(b in script for b in paths["backups"])
     assert "RESULT syntax-fail" in script and "RESULT reloaded" in script
     assert "systemctl reload sshd" in script   # reload, never restart
     assert "restart" not in script.replace("RESULT", "")
     assert "MaxAuthTries" in script and "PermitRootLogin" in script
     confirm = lh.build_sshd_confirm_script(paths)
-    assert paths["flag"] in confirm and paths["backup"] in confirm
+    assert paths["flag"] in confirm
+    assert all(b in confirm for b in paths["backups"])
 
 
 # ----------------------------------------------------------- approval
@@ -507,9 +533,9 @@ def test_apply_sshd_success(monkeypatch, tmp_path):
     items = [it for it in supported_items(plan, WEB)
              if it["key"] == "ssh.max_auth_tries"]
     b64 = base64.b64encode(b"MaxAuthTries 6\n").decode()
-    meta = ("@@ITEM meta\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
-            "B64 %s\nRESULT reloaded\n@@ITEM sshdT\nmaxauthtries 4\n"
-            "@@END\n" % b64)
+    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
+            "B64 %s\n@@ITEM meta\nRESULT reloaded\n"
+            "@@ITEM sshdT\nmaxauthtries 4\n@@END\n" % b64)
     calls = []
 
     def fake(host, script, cfg):
@@ -523,7 +549,7 @@ def test_apply_sshd_success(monkeypatch, tmp_path):
     monkeypatch.setattr(lh, "run_one", fake)
     monkeypatch.setattr(lh, "clone_cfg", lambda c, escalate=None: c)
     store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_sshd(WEB, items, None, store, 90)
+    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
     status, detail, prior, post = out["ssh.max_auth_tries"]
     assert status == lh.S_APPLIED and post == "4"
     # backup landed locally with the pre-change content
@@ -539,12 +565,13 @@ def test_apply_sshd_syntax_fail_reverts(monkeypatch, tmp_path):
     plan = load_broken()
     items = [it for it in supported_items(plan, WEB)
              if it["key"] == "ssh.max_auth_tries"]
-    meta = ("@@ITEM meta\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
-            "B64 -\nRESULT syntax-fail\nbad directive line 12\n@@END\n")
+    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
+            "B64 -\n@@ITEM meta\nRESULT syntax-fail\n"
+            "bad directive line 12\n@@END\n")
     monkeypatch.setattr(lh, "run_one",
                         lambda h, s, c: Result(WEB, ok=True, stdout=meta))
     store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_sshd(WEB, items, None, store, 90)
+    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
     status, detail, _, _ = out["ssh.max_auth_tries"]
     assert status == lh.S_FAILED and "sshd -t" in detail
 
@@ -553,8 +580,9 @@ def test_apply_sshd_probe_failure_reports_reverted(monkeypatch, tmp_path):
     plan = load_broken()
     items = [it for it in supported_items(plan, WEB)
              if it["key"] == "ssh.max_auth_tries"]
-    meta = ("@@ITEM meta\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
-            "B64 -\nRESULT reloaded\n@@ITEM sshdT\nmaxauthtries 4\n@@END\n")
+    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
+            "B64 -\n@@ITEM meta\nRESULT reloaded\n"
+            "@@ITEM sshdT\nmaxauthtries 4\n@@END\n")
     probes = {"n": 0}
 
     def fake(host, script, cfg):
@@ -570,7 +598,7 @@ def test_apply_sshd_probe_failure_reports_reverted(monkeypatch, tmp_path):
     monkeypatch.setattr(lh, "clone_cfg", lambda c, escalate=None: c)
     monkeypatch.setattr(lh.time, "sleep", lambda s: None)
     store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_sshd(WEB, items, None, store, 90)
+    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
     status, detail, _, _ = out["ssh.max_auth_tries"]
     assert status == lh.S_REVERTED and "watchdog" in detail
 
@@ -777,3 +805,236 @@ def test_parse_target_forms():
 def test_version_and_build_stamp():
     assert lh.__version__ and lh.BUILD
     assert lh.BUILD[:4].isdigit()  # starts with a date
+
+
+# ------------------------------------------------- verify script through bash
+# Regression for the login_defs probe: sh_quote()'d text dropped into the
+# middle of a single-quoted awk program is stripped by the shell, so awk saw
+# a bare identifier (an empty variable) instead of the key string, and every
+# login_defs item came back unverified. The fixture-driven parser tests could
+# not catch that, so this one executes the generated script in a real shell.
+
+def _run_verify_locally(items, login_defs_path):
+    import subprocess
+    script = lh.build_verify_script(items).replace(
+        lh.LOGIN_DEFS, str(login_defs_path))
+    p = subprocess.run(["bash", "-s"], input=script,
+                       capture_output=True, text=True, timeout=10)
+    return lh.split_items(p.stdout)
+
+
+def test_verify_script_login_defs_reads_real_value(tmp_path):
+    ld = tmp_path / "login.defs"
+    ld.write_text("# comment\nMAIL_DIR /var/mail\nPASS_MAX_DAYS\t99999\n"
+                  "UMASK 022\n")
+    item = {"key": "login_defs.pass_max_days",
+            "action": {"type": "login_defs", "key": "PASS_MAX_DAYS",
+                       "value": "365"},
+            "expected": "365", "observed": "99999"}
+    sections, complete = _run_verify_locally([item], ld)
+    assert complete
+    cur = lh.current_from_sections(item, 0, sections, {})
+    assert cur == "99999"
+    assert lh.classify(item, cur) == "as_planned"
+
+
+def test_verify_script_login_defs_hostile_key_is_inert(tmp_path):
+    # Verification runs BEFORE unsafe_reason() filtering, so the script must
+    # be injection-proof on its own even for a hostile key.
+    ld = tmp_path / "login.defs"
+    ld.write_text("PASS_MAX_DAYS 99999\n")
+    canary = tmp_path / "canary"
+    item = {"key": "x",
+            "action": {"type": "login_defs",
+                       "key": "'; touch %s; '" % canary, "value": "1"},
+            "expected": "1", "observed": "0"}
+    sections, complete = _run_verify_locally([item], ld)
+    assert complete
+    assert not canary.exists(), "hostile key escaped into the shell"
+
+
+# --------------------------------------------- sshd_config.d Include topology
+# The bug this guards: sshd takes the FIRST obtained value, and distros put
+# `Include sshd_config.d/*.conf` at the top of sshd_config. Editing the main
+# file left `PermitRootLogin yes` live in a drop-in, so root could still log
+# in after a run that reported success.
+
+def test_dropin_beats_main_config():
+    sites = lh.find_directive_sites(SSHD_TREE, "PermitRootLogin")
+    assert sites["effective"]["file"].endswith("01-permitrootlogin.conf")
+    assert sites["effective"]["value"] == "yes"
+    # the main-config copy is shadowed, not effective
+    assert [e["file"] for e in sites["shadowed"]] == [lh.SSHD_CONFIG]
+
+
+def test_include_position_decides_the_winner():
+    # Same files, but the Include moved to the BOTTOM: now main config wins.
+    files = dict(SSHD_FILES)
+    files[lh.SSHD_CONFIG] = ("PermitRootLogin no\n"
+                             "Include /etc/ssh/sshd_config.d/*.conf\n")
+    tree = lh.flatten_sshd_tree(files)
+    assert lh.find_directive_sites(tree, "PermitRootLogin")["effective"]["file"] \
+        == lh.SSHD_CONFIG
+
+
+def test_match_block_copy_is_never_the_target():
+    sites = lh.find_directive_sites(SSHD_TREE, "PermitRootLogin")
+    assert all(not e["in_match"] for e in
+               [sites["effective"]] + sites["shadowed"])
+    assert [e["lineno"] for e in sites["conditional"]] == [8]
+
+
+def test_key_equals_value_syntax_is_found():
+    # `MaxAuthTries=6` — the old grep only matched whitespace separators and
+    # would have appended a dead duplicate line.
+    site = lh.find_directive_sites(SSHD_TREE, "MaxAuthTries")["effective"]
+    assert site["file"] == lh.SSHD_CONFIG and site["value"] == "6"
+
+
+def test_relative_include_resolves_against_etc_ssh():
+    files = {lh.SSHD_CONFIG: "Include sshd_config.d/*.conf\n",
+             "/etc/ssh/sshd_config.d/10-x.conf": "PermitRootLogin yes\n"}
+    tree = lh.flatten_sshd_tree(files)
+    assert lh.find_directive_sites(tree, "PermitRootLogin")["effective"]
+
+
+def test_include_loop_terminates():
+    files = {lh.SSHD_CONFIG: "Include /etc/ssh/sshd_config\nPort 22\n"}
+    assert lh.flatten_sshd_tree(files)  # must not recurse forever
+
+
+def test_edit_targets_the_dropin_not_the_main_config():
+    edits = sshd_edits(("ssh.permit_root_login",))
+    assert edits[0]["targets"] == [
+        ("/etc/ssh/sshd_config.d/01-permitrootlogin.conf", 1)]
+    script, paths = lh.build_sshd_script(edits, "tok", 90)
+    assert "01-permitrootlogin.conf" in script
+    assert paths["files"] == [
+        "/etc/ssh/sshd_config.d/01-permitrootlogin.conf"]
+
+
+def test_fix_shadowed_rewrites_every_unconditional_copy():
+    edits = sshd_edits(("ssh.permit_root_login",), fix_shadowed=True)
+    assert sorted(f for f, _ in edits[0]["targets"]) == [
+        lh.SSHD_CONFIG, "/etc/ssh/sshd_config.d/01-permitrootlogin.conf"]
+    script, paths = lh.build_sshd_script(edits, "tok", 90)
+    # both files backed up, and the watchdog restores both
+    assert len(paths["backups"]) == 2
+    assert script.count("sleep 90") == 1
+    for b in paths["backups"]:
+        assert script.count(b) >= 3  # backup, syntax-fail restore, watchdog
+
+
+def test_append_lands_before_any_match_block():
+    files = {lh.SSHD_CONFIG: "Port 22\nMatch User backup\n  X11Forwarding no\n"}
+    tree = lh.flatten_sshd_tree(files)
+    item = {"key": "k", "action": {"type": "sshd_config",
+                                   "directive": "MaxAuthTries", "value": "4"}}
+    e = lh.plan_sshd_edit(item, tree)
+    assert e["targets"] == [] and e["insert_at"] == 2
+    script, _ = lh.build_sshd_script([e], "tok", 90)
+    assert "sed -i '2i MaxAuthTries 4'" in script
+
+
+def test_apply_sshd_without_topology_refuses_to_guess(tmp_path):
+    items = [it for it in supported_items(load_broken(), WEB)
+             if it["key"] == "ssh.max_auth_tries"]
+    store = lh.BackupStore(str(tmp_path), "run1")
+    out = lh.apply_sshd(WEB, items, None, store, 90, tree=[])
+    status, detail, _, _ = out["ssh.max_auth_tries"]
+    assert status == lh.S_FAILED and "refusing to guess" in detail
+
+
+def test_applied_detail_names_the_file_and_warns_about_shadows(monkeypatch,
+                                                               tmp_path):
+    items = [it for it in supported_items(load_broken(), WEB)
+             if it["key"] == "ssh.permit_root_login"]
+    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config.d/01-permitrootlogin.conf\n"
+            "MODE 644:root:root\nB64 -\n@@ITEM meta\nRESULT reloaded\n"
+            "@@ITEM sshdT\npermitrootlogin no\n@@END\n")
+    monkeypatch.setattr(lh, "run_one", lambda h, s, c:
+                        Result(WEB, ok=True, stdout="" if s.strip() in
+                               ("true",) or s.startswith("rm -f") else meta))
+    monkeypatch.setattr(lh, "clone_cfg", lambda c, escalate=None: c)
+    store = lh.BackupStore(str(tmp_path), "run1")
+    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
+    status, detail, _, post = out["ssh.permit_root_login"]
+    assert status == lh.S_APPLIED and post == "no"
+    assert "01-permitrootlogin.conf" in detail
+    assert "--fix-shadowed" in detail and lh.SSHD_CONFIG in detail
+
+
+def test_disarm_failure_is_reported_as_reverted(monkeypatch, tmp_path):
+    # If the watchdog cannot be disarmed it WILL revert; the report must not
+    # claim success.
+    items = [it for it in supported_items(load_broken(), WEB)
+             if it["key"] == "ssh.max_auth_tries"]
+    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
+            "B64 -\n@@ITEM meta\nRESULT reloaded\n"
+            "@@ITEM sshdT\nmaxauthtries 4\n@@END\n")
+
+    def fake(host, script, cfg):
+        if script.strip() == "true":
+            return Result(WEB, ok=True, stdout="")
+        if script.startswith("rm -f"):
+            return Result(WEB, error="connection reset by peer")
+        return Result(WEB, ok=True, stdout=meta)
+
+    monkeypatch.setattr(lh, "run_one", fake)
+    monkeypatch.setattr(lh, "clone_cfg", lambda c, escalate=None: c)
+    monkeypatch.setattr(lh.time, "sleep", lambda s: None)
+    store = lh.BackupStore(str(tmp_path), "run1")
+    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
+    status, detail, _, _ = out["ssh.max_auth_tries"]
+    assert status == lh.S_REVERTED and "disarm" in detail
+
+
+def test_password_login_warns_on_lockout_directives():
+    g = {"key": "ssh.pw", "check_id": "5.2.x", "title": "Password auth off",
+         "expected": "no", "disruptive": False, "caution": None,
+         "action_type": "sshd_config", "supported": True,
+         "hosts": [{"host": WEB, "item": {
+             "key": "ssh.pw", "observed": "yes",
+             "action": {"type": "sshd_config",
+                        "directive": "PasswordAuthentication",
+                        "value": "no"}}}]}
+    st = {WEB: {"ok": True, "current": {"ssh.pw": "yes"},
+                "cls": {"ssh.pw": "as_planned"}, "sshd_tree": SSHD_TREE}}
+    lines = []
+    lh.approve([g], st, input_fn=lambda p: "n", echo=lines.append,
+               pw_login=True)
+    assert any("logged in with a password" in ln for ln in lines)
+
+
+# ------------------------------------------- backups the rollback depends on
+
+def test_fresh_sysctl_file_is_removed_on_rollback(tmp_path):
+    # /etc/sysctl.d/60-linux-harden.conf did not exist before the run:
+    # restoring only the runtime value would let it return after a reboot.
+    store = lh.BackupStore(str(tmp_path), "run1")
+    store.add_absent(WEB, lh.SYSCTL_FILE)
+    store.add_sysctl(WEB, "net.ipv4.conf.all.accept_redirects", "1")
+    store.save()
+    _rid, man = lh.load_manifest(str(tmp_path), "run1")
+    script, _ = lh.build_rollback_script(man["hosts"][WEB], str(tmp_path),
+                                         "run1", WEB)
+    assert "rm -f '%s'" % lh.SYSCTL_FILE in script
+    assert "sysctl -w 'net.ipv4.conf.all.accept_redirects=1'" in script
+
+
+def test_truncated_apply_still_keeps_the_backup(monkeypatch, tmp_path):
+    items = [it for it in supported_items(load_broken(), WEB)
+             if it["key"] == "login_defs.pass_max_days"]
+    b64 = base64.b64encode(b"PASS_MAX_DAYS 99999\n").decode()
+    # backup arrived, then the stream was cut: no @@END
+    out = ("@@ITEM 0\nFILE /etc/login.defs\nMODE 644:root:root\nB64 %s\n"
+           "PRIOR 99999\n" % b64)
+    monkeypatch.setattr(lh, "run_one",
+                        lambda h, s, c: Result(WEB, ok=True, stdout=out))
+    store = lh.BackupStore(str(tmp_path), "run1")
+    res = lh.apply_host(WEB, items, None, store, 90)
+    status, detail, _, _ = res["login_defs.pass_max_days"]
+    assert status == lh.S_FAILED and "truncated" in detail
+    entry = store.manifest["hosts"][WEB][0]
+    saved = open(os.path.join(store.dir, entry["local"]), "rb").read()
+    assert saved == b"PASS_MAX_DAYS 99999\n"

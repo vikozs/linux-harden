@@ -17,6 +17,7 @@ first, and `--rollback` restores it.
 - [What it does](#what-it-does)
 - [Safety model](#safety-model)
 - [What it can fix](#what-it-can-fix)
+- [Which file gets edited](#which-file-gets-edited)
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Quick start](#quick-start)
@@ -65,7 +66,7 @@ Version 1 executes the low-risk, well-defined action types:
 
 | Action type | What happens |
 |---|---|
-| `sshd_config` | Edit the directive in `/etc/ssh/sshd_config`, `sshd -t`, reload under the guard |
+| `sshd_config` | Edit the directive **in the file that actually decides it**, `sshd -t`, reload under the guard |
 | `sysctl` | Set at runtime and persist in `/etc/sysctl.d/60-linux-harden.conf` |
 | `login_defs` | Set the key in `/etc/login.defs` |
 | `file_mode` | `chmod`/`chown` the file |
@@ -74,7 +75,52 @@ Everything else in the plan (`package_*`, `service_enable`, `reboot`,
 `manual`) is listed in the report as needing a human, exactly as the plan
 schema requires. The tool never guesses at an action type it does not know.
 
+## Which file gets edited
+
+sshd uses the **first** value it obtains for a keyword, and every mainstream
+distro ships `Include /etc/ssh/sshd_config.d/*.conf` at the **top** of
+`sshd_config`. A drop-in therefore beats the main file. Editing
+`/etc/ssh/sshd_config` to say `PermitRootLogin no` while
+`sshd_config.d/01-permitrootlogin.conf` still says `yes` changes nothing, and
+root can still log in.
+
+So linux-harden does not assume a file. At `--apply` time it reads
+`sshd_config` and every file its `Include` lines pull in, reproduces sshd's
+parse order, and edits the exact `file:line` that determines the effective
+value. The approval prompt shows where the edit will land before you approve:
+
+```
+[2/5] 5.2.1  SSH: root login disabled
+      key: ssh.permit_root_login   action: sshd_config   expected: no   DISRUPTIVE
+      CAUTION: Verify a sudo-capable non-root account can log in first.
+        web01.example.com   observed: yes  -> /etc/ssh/sshd_config.d/01-permitrootlogin.conf:2  SHADOWS /etc/ssh/sshd_config:4 (left as-is; --fix-shadowed)
+```
+
+Consequences worth knowing:
+
+- **Shadowed duplicates are reported, not silently rewritten.** Above, the
+  main config's `PermitRootLogin` is dead once the drop-in says `no` — but it
+  returns the moment someone deletes the drop-in, and an auditor reading
+  `sshd_config` sees the old value. `--fix-shadowed` rewrites every
+  unconditional copy; all are backed up and all are rolled back.
+- **`Match` blocks are never edited.** A directive inside a `Match` is
+  conditional, so it is reported alongside the result rather than changed.
+- **A new directive is inserted before the first `Match` block**, never
+  appended past it, where it would silently become conditional.
+- **Both `Key value` and `Key=value` are recognised.**
+- **If the Include layout cannot be read, the item fails rather than
+  guessing.** Blindly appending to the main config is the failure this whole
+  section exists to prevent.
+- The drop-in may well be owned by config management. linux-harden names the
+  file it changed in the report so you can push the same change upstream.
+
 ## Requirements
+
+> **Password SSH login and password-auth directives.** If you log in with a
+> password, hardening `PasswordAuthentication`, `KbdInteractiveAuthentication`
+> or `UsePAM` to `no` breaks the connectivity probe, and the watchdog will
+> correctly revert the change. Use key-based auth for those checks. The tool
+> warns before you approve one.
 
 **Controller** (the machine you run it from): Python 3.9+, `openpyxl`, the
 system `ssh` client, and `sshpass` only if you use password SSH login.
@@ -205,6 +251,7 @@ a command exited 0. Re-run linux-audit afterwards for an independent view.
 | `--backup-dir DIR` | Local backup root (default `backups`) |
 | `--rollback [RUN_ID]` | Restore from a backup run (default: latest) |
 | `--list-backups` | List backup runs and exit |
+| `--fix-shadowed` | also rewrite sshd directive copies shadowed by the effective one |
 | `--watchdog SECS` | sshd auto-restore timeout (default 90) |
 | `-u, --user USER` | Default SSH user |
 | `-p, --port PORT` | Default SSH port |
@@ -236,9 +283,10 @@ Named here so nobody has to discover them:
 
 - Executes only the four action types above. Patching, package changes,
   service enablement and reboots stay with you.
-- `sshd_config` is edited in place. A drop-in in `sshd_config.d` that sets
-  the same directive earlier wins; the tool detects this via `sshd -T` and
-  reports it rather than fighting it.
+- `Include` expansion is one level deep, which is what the distros ship. A
+  drop-in that itself includes further files is not followed.
+- Shadowed duplicates of an sshd directive are reported but left alone unless
+  you pass `--fix-shadowed`.
 - `login_defs` changes affect new accounts only; existing users need `chage`.
 - The remote edits assume GNU sed and coreutils, the same baseline
   linux-audit collects with.
@@ -260,9 +308,18 @@ There is no unattended mode; run it from a real shell.
 the audit observed. Re-audit, or approve the drifted host explicitly when
 prompted.
 
-**An sshd item reports `failed` with "overridden by an earlier Include"** — a
-file in `/etc/ssh/sshd_config.d/` sets the same directive. Edit or remove
-that drop-in; first obtained value wins in sshd.
+**An sshd item reports `failed` saying another file still wins** — something
+set the directive earlier in the parse order than the file that was edited,
+usually a drop-in added between the audit and the run. Re-run linux-audit; the
+`Detail` column names the file that was changed.
+
+**An sshd item reports `failed` with "refusing to guess"** — the Include
+topology could not be read (unreadable `sshd_config`, or `sudo` did not
+escalate). Nothing was changed.
+
+**`applied`, but the value still looks wrong to an auditor** — check `Detail`
+for a `SHADOWS` note: a dead duplicate is sitting in another file. Re-run with
+`--fix-shadowed`.
 
 **An sshd item reports `reverted`** — the connectivity probe failed and the
 watchdog restored the previous config. The host is as it was. Investigate

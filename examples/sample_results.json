@@ -1,13 +1,13 @@
 {
   "schema": "linux-audit.hardening-result",
   "schema_version": "1.0",
-  "generated": "2026-07-17T20:02:05+00:00",
+  "generated": "2026-07-23T10:15:42+00:00",
   "generator": {
     "tool": "linux-harden",
-    "version": "1.0.0",
-    "build": "2026-07-17.initial"
+    "version": "1.1.0",
+    "build": "2026-07-23.sshd-include-topology"
   },
-  "run_id": "20260717-120000",
+  "run_id": "20260723-101500",
   "mode": "apply",
   "plan": {
     "generated": "2026-07-17T10:00:00+00:00",
@@ -20,9 +20,9 @@
   "summary": {
     "hosts_verified": 2,
     "hosts_unreachable": 0,
-    "items_applied": 3,
+    "items_applied": 5,
     "items_already_compliant": 0,
-    "items_skipped": 3,
+    "items_skipped": 1,
     "items_failed": 0,
     "items_reverted": 0,
     "items_manual": 1,
@@ -32,10 +32,10 @@
       "reverted": 0,
       "drift_skipped": 0,
       "unverified_skipped": 0,
-      "skipped": 3,
+      "skipped": 1,
       "manual": 1,
       "unsupported": 1,
-      "applied": 3,
+      "applied": 5,
       "already_compliant": 0
     }
   },
@@ -52,7 +52,7 @@
           "action_type": "sshd_config",
           "disruptive": false,
           "status": "applied",
-          "detail": null,
+          "detail": "edited /etc/ssh/sshd_config:4",
           "prior": "6",
           "post": "4"
         },
@@ -62,10 +62,10 @@
           "title": "SSH: root login disabled",
           "action_type": "sshd_config",
           "disruptive": true,
-          "status": "skipped",
-          "detail": "not approved by operator",
+          "status": "applied",
+          "detail": "edited /etc/ssh/sshd_config.d/01-permitrootlogin.conf:2; NOTE: PermitRootLogin still set at /etc/ssh/sshd_config:5 \u2014 now dead, but will take effect again if the file above is removed. Re-run with --fix-shadowed.",
           "prior": "yes",
-          "post": null
+          "post": "no"
         },
         {
           "key": "sysctl.ip_redirects",
@@ -84,10 +84,10 @@
           "title": "PASS_MAX_DAYS <= 365",
           "action_type": "login_defs",
           "disruptive": false,
-          "status": "skipped",
-          "detail": "not approved by operator",
+          "status": "applied",
+          "detail": null,
           "prior": "99999",
-          "post": null
+          "post": "365"
         },
         {
           "key": "files.crontab_mode",
@@ -118,7 +118,7 @@
           "action_type": "package_update",
           "disruptive": true,
           "status": "unsupported",
-          "detail": "action type 'package_update' is not executed by linux-harden 1.0.0",
+          "detail": "action type 'package_update' is not executed by linux-harden 1.1.0",
           "prior": null,
           "post": null
         }
@@ -136,7 +136,7 @@
           "action_type": "sshd_config",
           "disruptive": false,
           "status": "applied",
-          "detail": null,
+          "detail": "edited /etc/ssh/sshd_config:2",
           "prior": "8",
           "post": "4"
         }
