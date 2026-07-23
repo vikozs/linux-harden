@@ -1,0 +1,22 @@
+# Run artifacts. These describe your infrastructure and its weaknesses;
+# they must never end up in a repository (see README: Security considerations).
+plan.json
+*plan*.json
+!examples/sample_plan.json
+!tests/fixtures/plan_*.json
+harden_results.json
+*results*.json
+!examples/sample_results.json
+harden_report.xlsx
+*.xlsx
+backups/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
