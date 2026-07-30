@@ -155,7 +155,7 @@ python3 linux_harden.py plan.json
 python3 linux_harden.py plan.json --apply
 
 # password SSH login + sudo with the same password (one prompt)
-python3 linux_harden.py plan.json --apply -u sa.vko --ask-ssh-pass --sudo-pass-same-as-ssh
+python3 linux_harden.py plan.json --apply -u local.user --ask-ssh-pass --sudo-pass-same-as-ssh
 ```
 
 Authentication flags are identical to linux-audit: key/agent/`~/.ssh/config`
