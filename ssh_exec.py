@@ -17,7 +17,7 @@ Quick use
 ---------
     from ssh_exec import SSHConfig, run_fleet, parse_hosts
 
-    cfg = SSHConfig(user="sa.vko", ask_ssh_pass=True, sudo_pass_same_as_ssh=True)
+    cfg = SSHConfig(user="local.user", ask_ssh_pass=True, sudo_pass_same_as_ssh=True)
     cfg.resolve_passwords()                      # prompts once, reuses for all
 
     hosts = parse_hosts("hosts.txt")
@@ -197,8 +197,12 @@ def run_one(host, script, cfg):
 
         return _run_sudo_pass(label, base, data, cfg, env)
 
-    except subprocess.TimeoutExpired:
-        return Result(label, error="timed out after %ds" % cfg.cmd_timeout)
+    except subprocess.TimeoutExpired as e:
+        # Keep what arrived: the remote script may have changed things already
+        # and may still be running.
+        return Result(label, stdout=(e.stdout or b"").decode(errors="replace"),
+                      stderr=(e.stderr or b"").decode(errors="replace"),
+                      error="timed out after %ds" % cfg.cmd_timeout)
     except FileNotFoundError as e:
         return Result(label, error="missing binary: %s" % e)
     except Exception as e:  # noqa: BLE001 - a bad host must not kill the fleet
@@ -213,12 +217,18 @@ def _run_sudo_pass(label, base, data, cfg, env):
     temp file first, then run it under sudo with only the password on stdin.
     """
     token = base64.urlsafe_b64encode(os.urandom(9)).decode().rstrip("=")
-    tmp = "/tmp/.rex_%s.sh" % token
-
-    stage = _exec(base + ["umask 077; cat > %s" % tmp], data, cfg.cmd_timeout, env)
-    if stage.returncode != 0:
+    # Prefer /dev/shm: a full root filesystem must not stop us from connecting.
+    name = ".rex_%s.sh" % token
+    put = ("umask 077; d=/dev/shm; [ -d $d ] && [ -w $d ] || d=/tmp; "
+           "cat > $d/%s && echo staged:$d || { rm -f $d/%s; exit 1; }" % (name, name))
+    stage = _exec(base + [put], data, cfg.cmd_timeout, env)
+    where = re.search(r"^staged:(/dev/shm|/tmp)\s*$",
+                      stage.stdout.decode(errors="replace"), re.M)
+    if stage.returncode != 0 or not where:
         return Result(label, error="staging failed: " +
                       stage.stderr.decode(errors="replace").strip())
+
+    tmp = "%s/%s" % (where.group(1), name)
 
     # -p '' suppresses the sudo prompt so it never pollutes stdout
     run = "sudo -S -p '' bash %s; rc=$?; rm -f %s; exit $rc" % (tmp, tmp)
