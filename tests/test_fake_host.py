@@ -42,7 +42,7 @@ exit 0
 a="${@: -1}"
 case "$a" in
   *=*) printf '%s' "${a#*=}" > "$R/sys/${a%%=*}" ;;
-  *) cat "$R/sys/$a" ;;
+  *) cat "$R/sys/$a" && echo ;;
 esac
 """,
 }
@@ -330,10 +330,176 @@ def test_lost_reply_to_the_disarm_is_not_a_reverted_change(host, store):
     assert os.listdir(host.root / "root") == []   # nothing left behind
 
 
-def test_disarm_failure_is_reported_as_reverted(host, store):
+def test_disarm_failure_is_reported_as_reverted(host, store, monkeypatch):
+    monkeypatch.setattr(lh.time, "sleep", lambda s: REAL_SLEEP(2.5))
     host.hook = lambda s, c: Result(HOST, error="reset") if s.startswith("if mv") else None
     status, out = apply(store, "root")
     assert status == {"root": lh.S_REVERTED} and "disarm" in out["root"][1]
+
+
+def test_reverted_is_only_claimed_when_the_old_files_are_back(host, store):
+    # The watchdog was disarmed after all; only the answer got lost, twice.
+    def hook(script, _cfg):
+        if script.startswith("if mv"):
+            host.bash(script)
+            return Result(HOST, error="reset")
+    host.hook = hook
+    status, out = apply(store, "root", watchdog=60)
+    assert status == {"root": lh.S_FAILED} and "NOT back" in out["root"][1]
+    host.hook = lambda s, c: Result(HOST, error="gone") if "sshd_config.d" in s and \
+        "echo OLD" in s else hook(s, c)
+    host.write(DROPIN, "PermitRootLogin yes\n")
+    status, out = apply(store, "root", watchdog=60)
+    assert status == {"root": lh.S_FAILED} and "could not check" in out["root"][1]
+
+
+def test_change_between_backup_and_edit_is_noticed(host, store):
+    def hook(script, _cfg):
+        if "give_up" in script:
+            host.write("/etc/ssh/sshd_config",
+                       "Include sshd_config.d/*.conf\nAllowUsers a\nMaxAuthTries 6\n")
+    host.hook = hook
+    status, out = apply(store, "tries")
+    assert status == {"tries": lh.S_FAILED} and "run again" in out["tries"][1]
+    assert "AllowUsers a" in host.path("/etc/ssh/sshd_config").read_text()
+
+
+def test_no_edit_without_a_working_watchdog(host, store):
+    before = host.state()
+
+    def hook(script, _cfg):
+        if "give_up" in script:
+            # what a full /root looks like: the script is cut short
+            return host.bash("cat(){ head -n 1; }; " + script)
+    host.hook = hook
+    status, out = apply(store, "root")
+    assert status == {"root": lh.S_FAILED} and "watchdog" in out["root"][1]
+    assert host.state() == before and os.listdir(host.root / "root") == []
+
+
+def test_inserted_line_does_not_move_the_other_edits(host, store):
+    host.write("/etc/ssh/sshd_config", "Include sshd_config.d/*.conf\nMatch User x\n"
+               "X11Forwarding no\nMatch all\nMaxAuthTries 6\n")
+    new = item("env", "sshd_config", "no", "", directive="PermitUserEnvironment",
+               value="no")
+    items = [new] + pick("tries")
+    tree = lh.verify_host(HOST, items, SSHConfig())["sshd_tree"]
+    out = lh.apply_host(HOST, items, SSHConfig(), store, 1, tree)
+    assert {v[0] for v in out.values()} == {lh.S_APPLIED}, out
+    assert host.path("/etc/ssh/sshd_config").read_text() == (
+        "Include sshd_config.d/*.conf\nPermitUserEnvironment no\nMatch User x\n"
+        "X11Forwarding no\nMatch all\nMaxAuthTries 4\n")
+
+
+def test_nested_quoted_include_is_followed(host, store):
+    host.write("/etc/ssh/sshd_config",
+               'Include="sshd_config.d/*.conf"\nPermitRootLogin yes\n')
+    host.write(DROPIN, "Include deep.conf # more\n")
+    host.write("/etc/ssh/deep.conf", "PermitRootLogin yes\n")
+    st = lh.verify_host(HOST, pick("root"), SSHConfig())
+    sites = lh.find_directive_sites(st["sshd_tree"], "PermitRootLogin")
+    assert sites["effective"]["file"] == "/etc/ssh/deep.conf"
+
+
+def test_config_file_that_rollback_would_refuse_is_not_edited(host, store):
+    host.path(DROPIN).rename(host.path("/etc/ssh/sshd_config.d/a'b.conf"))
+    before = host.state()
+    status, out = apply(store, "root")
+    assert status == {"root": lh.S_FAILED} and "unsafe path" in out["root"][1]
+    assert host.state() == before
+
+
+def test_fix_shadowed_works_on_a_compliant_host(host):
+    host.write(DROPIN, "PermitRootLogin no\n")
+    host.write("/etc/ssh/sshd_config",
+               "Include sshd_config.d/*.conf\nPermitRootLogin yes\n")
+    items = pick("root")
+    st = {HOST: lh.verify_host(HOST, items, SSHConfig())}
+    g = lh.group_items({"hosts": [{"host": HOST, "remediation": items}]})[0]
+    assert lh.eligibility(g, st)[2][HOST][0] == lh.S_COMPLIANT
+    assert lh.eligibility(g, st, fix_shadowed=True)[0] == [(HOST, "no")]
+
+
+def test_missing_login_defs_key_is_offered_and_added(host, store):
+    host.write("/etc/login.defs", "# PASS_MAX_DAYS 1\nPASS_MIN_DAYS 0\n")
+    items = pick("max")
+    items[0]["observed"] = None
+    st = lh.verify_host(HOST, items, SSHConfig())
+    assert st["current"]["max"] == lh.UNSET and st["cls"]["max"] == "as_planned"
+    status, _ = apply(store, "max")
+    assert status == {"max": lh.S_APPLIED}
+    host.path("/etc/login.defs").unlink()
+    assert lh.verify_host(HOST, items, SSHConfig())["cls"]["max"] == "unknown"
+
+
+def test_later_sysctl_file_is_reported(host, store):
+    host.write("/etc/sysctl.d/99-local.conf", "# x\n-kernel/a = 1\n")
+    host.write("/etc/sysctl.d/10-early.conf", "kernel.a = 1\n")
+    status, out = apply(store, "a")
+    assert status == {"a": lh.S_FAILED}
+    assert "99-local.conf" in out["a"][1] and "boot" in out["a"][1]
+    # in effect now, so only the boot value is still wrong
+    st = lh.verify_host(HOST, pick("a"), SSHConfig())
+    g = lh.group_items({"hosts": [{"host": HOST, "remediation": pick("a")}]})[0]
+    assert lh.eligibility(g, {HOST: st})[0]
+    lines = []
+    lh.approve([g], {HOST: st}, input_fn=lambda p: "n", echo=lines.append)
+    assert "99-local.conf sets it to '1' at boot" in "\n".join(lines)
+    host.path("/etc/sysctl.d/99-local.conf").unlink()
+    st = lh.verify_host(HOST, pick("a"), SSHConfig())
+    assert not lh.eligibility(g, {HOST: st})[0]
+
+
+def test_refused_sysctl_is_not_left_for_the_next_boot(host, store):
+    (host.root / "bin/sysctl").write_text(
+        '#!/bin/bash\ncase "$*" in *=*) exit 1;; esac\necho 1\n')
+    assert apply(store, "a")[0] == {"a": lh.S_FAILED}
+    assert not host.path(lh.SYSCTL_FILE).exists()
+
+
+def test_sysctl_that_cannot_be_saved_is_taken_back(host, store):
+    real = host.bash
+    host.hook = lambda s, c: real("touch(){ return 1; }; " + s) \
+        if "persist" in s else None
+    assert apply(store, "a")[0] == {"a": lh.S_FAILED}
+    assert (host.root / "sys/kernel.a").read_text() == "1"
+
+
+def test_group_alone_and_order_of_chown_and_chmod():
+    act = {"type": "file_mode", "path": "/x", "mode": "640", "group": "shadow"}
+    assert lh.apply_cmds({"action": act}) == ["chgrp shadow '/x'", "chmod 640 '/x'"]
+    script, _ = lh.build_rollback_script(
+        [{"type": "file_mode", "path": "/x", "prior": "4755 0 0"}], "", "", HOST)
+    assert script.index("chown 0:0") < script.index("chmod 4755")
+
+
+def test_mode_and_content_of_one_file_roll_back_together(host, store):
+    before = host.state()
+    mode = item("mode", "file_mode", "600", "644", path="/etc/ssh/sshd_config",
+                mode="600", owner="root", group="root")
+    items = [mode] + pick("tries")
+    tree = lh.verify_host(HOST, items, SSHConfig())["sshd_tree"]
+    out = lh.apply_host(HOST, items, SSHConfig(), store, 1, tree)
+    assert {v[0] for v in out.values()} == {lh.S_APPLIED}, out
+    assert rollback(store) == (True, None)
+    assert host.state() == before
+
+
+def test_rollback_names_what_it_could_not_restore(host, store):
+    apply(store, "a")
+    store.manifest["hosts"][HOST].append({"type": "file_mode", "path": "/etc/a b",
+                                          "prior": "600 0 0"})
+    store.save()
+    ok, err = rollback(store)
+    assert not ok and "/etc/a b" in err
+
+
+def test_backups_are_private(host, store):
+    apply(store, "max")
+    for cur, dirs, names in os.walk(store.dir):
+        for n in dirs + names:
+            assert os.stat(os.path.join(cur, n)).st_mode & 0o77 == 0, n
+    assert os.stat(store.dir).st_mode & 0o77 == 0
 
 
 def test_probe_never_reuses_an_open_connection(host, store):

@@ -52,6 +52,9 @@ first, and `--rollback` restores it.
 - **Re-verification before applying.** A host whose current value no longer
   matches what the audit observed is flagged as drifted and confirmed per
   host. A value that cannot be read is skipped, never guessed.
+- **Never loosens a setting.** A host that is already stricter than the plan
+  (`MaxAuthTries 3` for a wanted `4`, `PASS_MAX_DAYS 90` for `365`, mode `600`
+  for `640`) counts as compliant.
 - **Local backups + rollback.** Every file is copied to your machine and
   recorded in the manifest before it is modified. If that fails, the host is
   not changed. `--rollback` restores the previous state.
@@ -68,8 +71,8 @@ Version 1 executes the low-risk, well-defined action types:
 | Action type | What happens |
 |---|---|
 | `sshd_config` | Edit the directive **in the file that actually decides it**, `sshd -t`, reload under the guard |
-| `sysctl` | Set at runtime and persist in `/etc/sysctl.d/60-linux-harden.conf` |
-| `login_defs` | Set the key in `/etc/login.defs` |
+| `sysctl` | Set at runtime and persist in `/etc/sysctl.d/60-linux-harden.conf`. If a file that is read later sets another value at boot, the item is `failed` and names that file |
+| `login_defs` | Set the key in `/etc/login.defs`, or add it if it is missing |
 | `file_mode` | `chmod`/`chown` the file |
 
 Everything else in the plan (`package_*`, `service_enable`, `reboot`,
@@ -109,9 +112,10 @@ Consequences worth knowing:
   conditional, so it is reported alongside the result rather than changed.
 - **A new directive is inserted before the first `Match` block**, never
   appended past it, where it would silently become conditional.
-- **Both `Key value` and `Key=value` are recognised.**
-- **If the Include layout cannot be read, the item fails rather than
-  guessing.** Blindly appending to the main config is the failure this whole
+- **Both `Key value` and `Key=value` are recognised**, quotes around `Include`
+  paths too, and so are old names such as `ChallengeResponseAuthentication`.
+- **If the Include layout cannot be read or followed (a path with spaces, for
+  example), the item fails rather than guessing.** Blindly appending to the main config is the failure this whole
   section exists to prevent.
 - The drop-in may well be owned by config management. linux-harden names the
   file it changed in the report so you can push the same change upstream.
@@ -194,8 +198,9 @@ One prompt per check, fleet-wide:
 Changing sshd over ssh can lock you out. Every `sshd_config` change runs
 under a three-layer guard:
 
-1. The old config is backed up (locally and on the host), the edit is made,
-   and `sshd -t` validates it. A syntax failure or a failed reload restores
+1. The old config is backed up (locally and on the host) and the copy is
+   compared. If the file changed since it was verified, or the backup or the
+   watchdog could not be prepared, nothing is edited. Then the edit is made, and `sshd -t` validates it. A syntax failure or a failed reload restores
    the old config.
 2. A watchdog is armed on the host before the edit, then sshd is **reloaded** (never
    restarted; existing sessions survive). If the watchdog is not disarmed
@@ -207,7 +212,8 @@ under a three-layer guard:
    nothing about whether new logins still work.
 
 If the probe fails, the tool waits out the watchdog, confirms the host came
-back, and reports the item as `reverted`.
+back, and compares the files with the backup. Only if they are the old ones is
+the item reported as `reverted`, otherwise as `failed`.
 
 After the reload, the effective value is read back from `sshd -T`. If a
 drop-in in `sshd_config.d` overrides the directive (first match wins in
@@ -232,7 +238,11 @@ python3 linux_harden.py --rollback 20260717-143012
 Rollback shows what it will restore, asks for confirmation, restores files,
 modes and sysctl values, and if any sshd file was involved it runs `sshd -t`
 before reloading and probes connectivity after. The manifest is written before
-each change, so an interrupted run can be rolled back too.
+each change, so an interrupted run can be rolled back too. Anything that could
+not be restored is listed.
+
+Run ids are in UTC. The backups, the results and the report are readable by
+their owner only.
 
 ## Outputs
 
@@ -245,6 +255,10 @@ each change, so an interrupted run can be rolled back too.
 Both outputs derive from the same records; neither is parsed from the other.
 `applied` means the post-check read back the expected value, not merely that
 a command exited 0. Re-run linux-audit afterwards for an independent view.
+
+Exit codes: `0` done, `1` some items failed or were reverted, `2` nothing was
+done (bad arguments, a refused plan, an output file that cannot be written),
+`130` interrupted.
 
 ## Command-line options
 
@@ -290,8 +304,7 @@ Named here so nobody has to discover them:
 
 - Executes only the four action types above. Patching, package changes,
   service enablement and reboots stay with you.
-- `Include` expansion is one level deep, which is what the distros ship. A
-  drop-in that itself includes further files is not followed.
+- `Include` is followed up to five levels deep. A deeper layout is refused.
 - Shadowed duplicates of an sshd directive are reported but left alone unless
   you pass `--fix-shadowed`.
 - `login_defs` changes affect new accounts only; existing users need `chage`.
