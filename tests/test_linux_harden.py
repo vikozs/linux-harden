@@ -786,7 +786,8 @@ def test_relative_include_resolves_against_etc_ssh():
 
 def test_include_loop_terminates():
     files = {lh.SSHD_CONFIG: "Include /etc/ssh/sshd_config\nPort 22\n"}
-    assert lh.flatten_sshd_tree(files)  # must not recurse forever
+    # must not recurse forever; sshd refuses such a config too
+    assert lh.flatten_sshd_tree(files) == []
 
 
 def test_edit_targets_the_dropin_not_the_main_config():
@@ -862,3 +863,152 @@ def test_fresh_sysctl_file_is_removed_on_rollback(tmp_path):
                                          "run1", WEB)
     assert "rm -f '%s'" % lh.SYSCTL_FILE in script
     assert "sysctl -w 'net.ipv4.conf.all.accept_redirects=1'" in script
+
+
+# ---------------------------------------------------------------- 1.3.0
+
+
+def sshd_item(directive, value):
+    return {"key": "k", "expected": value, "action": {
+        "type": "sshd_config", "directive": directive, "value": value}}
+
+
+@pytest.mark.parametrize("action,expected,current,ok", [
+    ({"type": "sshd_config", "directive": "MaxAuthTries"}, "4", "3", True),
+    ({"type": "sshd_config", "directive": "MaxAuthTries"}, "4", "6", False),
+    ({"type": "sshd_config", "directive": "LoginGraceTime"}, "60", "0", False),
+    ({"type": "login_defs", "key": "PASS_MAX_DAYS"}, "365", "90", True),
+    ({"type": "login_defs", "key": "PASS_MAX_DAYS"}, "365", "-1", False),
+    ({"type": "login_defs", "key": "PASS_MIN_DAYS"}, "1", "7", True),
+    ({"type": "login_defs", "key": "PASS_MIN_DAYS"}, "1", "0", False),
+    ({"type": "login_defs", "key": "UMASK"}, "027", "077", True),
+    ({"type": "login_defs", "key": "UMASK"}, "027", "022", False),
+    ({"type": "login_defs", "key": "PASS_MAX_DAYS"}, "365", lh.UNSET, False),
+    ({"type": "sysctl", "key": "net.ipv4.conf.all.rp_filter"}, "1", "2", False),
+    ({"type": "file_mode", "mode": "0640", "owner": "root"}, "0640_or_stricter",
+     "0 root root", True),
+    ({"type": "file_mode", "mode": "0640", "owner": "root"}, "0640_or_stricter",
+     "604 root root", False),
+])
+def test_a_stricter_value_is_never_loosened(action, expected, current, ok):
+    assert lh.compliant({"action": action, "expected": expected}, current) is ok
+
+
+def test_mode_without_owner_from_the_audit_is_not_drift():
+    it = {"action": {"type": "file_mode", "mode": "600"}, "observed": "0644"}
+    assert lh.classify(it, "644 root root") == "as_planned"
+    assert lh.classify(it, "664 root root") == "drift"
+
+
+@pytest.mark.parametrize("line", [
+    'Include "/etc/ssh/sshd_config.d/*.conf"',
+    "Include=/etc/ssh/sshd_config.d/*.conf",
+    "include = sshd_config.d/*.conf  # vendor",
+])
+def test_include_spellings(line):
+    files = {lh.SSHD_CONFIG: line + "\nPermitRootLogin no\n",
+             "/etc/ssh/sshd_config.d/a.conf": "PermitRootLogin yes\n"}
+    sites = lh.find_directive_sites(lh.flatten_sshd_tree(files), "PermitRootLogin")
+    assert sites["effective"]["file"].endswith("a.conf")
+
+
+def test_include_that_cannot_be_followed_is_refused():
+    files = {lh.SSHD_CONFIG: 'Include "/etc/ssh/my dir/*.conf"\nPort 22\n'}
+    assert lh.flatten_sshd_tree(files) == []
+
+
+def test_match_ends_with_the_included_file():
+    files = {lh.SSHD_CONFIG: "Include a.conf\nPermitRootLogin yes\n"
+                             "Match User x\nInclude b.conf\n",
+             "/etc/ssh/a.conf": "Match User backup\n  X11Forwarding no\n",
+             "/etc/ssh/b.conf": "Match all\nPermitRootLogin no\n"}
+    sites = lh.find_directive_sites(lh.flatten_sshd_tree(files), "PermitRootLogin")
+    assert sites["effective"]["file"] == lh.SSHD_CONFIG and not sites["shadowed"]
+    assert [e["file"] for e in sites["conditional"]] == ["/etc/ssh/b.conf"]
+
+
+def test_old_directive_names():
+    files = {lh.SSHD_CONFIG: "ChallengeResponseAuthentication yes\n"}
+    it = sshd_item("KbdInteractiveAuthentication", "no")
+    assert lh.plan_sshd_edit(it, lh.flatten_sshd_tree(files))["targets"]
+    # two separate settings before OpenSSH 8.7
+    old = lh.flatten_sshd_tree(files, aliases=False)
+    assert not lh.plan_sshd_edit(it, old)["targets"]
+
+
+def test_ipv6_target_with_a_port():
+    assert lh.parse_target("u@[fd00::1]:2222") == {
+        "target": "fd00::1", "user": "u", "port": "2222"}
+
+
+@pytest.mark.parametrize("change", [
+    {"generated": "2099-01-01T00:00:00Z"},
+    {"hosts": [{"host": "h", "remediation": [{"action": {}}]}]},
+    {"hosts": ["h"]},
+])
+def test_plans_that_are_refused(tmp_path, change):
+    plan = dict(json.load(open(CLEAN)), **change)
+    p = tmp_path / "x.json"
+    p.write_text(json.dumps(plan))
+    with pytest.raises(lh.PlanError):
+        lh.load_plan(str(p), now=fixed_now())
+
+
+def test_newest_run_is_chosen_by_its_date(tmp_path):
+    for run, made in (("20261025-025000", "2026-10-25T00:50:00+00:00"),
+                      ("20261025-021000", "2026-10-25T01:10:00+00:00")):
+        store = lh.BackupStore(str(tmp_path), run)
+        store.manifest["generated"] = made
+        store.save()
+    assert lh.load_manifest(str(tmp_path))[0] == "20261025-021000"
+
+
+def test_unchecked_host_and_control_characters_in_the_report(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    plan, st, records = build_all_records()
+    plan["hosts"].append({"host": "idle", "remediation": []})
+    records[0]["prior"] = "1\x1b[2J"
+    out = tmp_path / "r.xlsx"
+    lh.write_report(str(out), plan, records, st, "x", "apply")
+    assert out.stat().st_mode & 0o77 == 0
+    rows = {r[0].value: r[1].value
+            for r in openpyxl.load_workbook(str(out))["Summary"].iter_rows()}
+    assert rows["idle"] == "not checked" and rows[WEB] == "yes"
+
+
+def test_bad_output_path_stops_before_any_connection(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(lh.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(lh, "run_one", lambda *a: pytest.fail("connected"))
+    rc = lh.main([BROKEN, "--force", "--apply", "--results",
+                  str(tmp_path / "none" / "r.json")])
+    assert rc == 2 and "ERROR" in capsys.readouterr().out
+
+
+# --- shared helpers ---------------------------------------------------------
+
+def test_host_list_ipv6_and_refused_names(tmp_path):
+    import ssh_exec
+    p = tmp_path / "h"
+    p.write_text("[fd00::1]:2222\nroot@fd00::2\nweb:22 # note\n-oProxyCommand=x\n")
+    hosts = ssh_exec.parse_hosts(str(p))
+    assert [(h["target"], h["user"], h["port"]) for h in hosts[:3]] == [
+        ("fd00::1", None, "2222"), ("fd00::2", "root", None), ("web", None, "22")]
+    assert ssh_exec.host_label(hosts[0]) == "[fd00::1]:2222"
+    res = ssh_exec.run_one(hosts[3], "true", ssh_exec.SSHConfig(user="u"))
+    assert not res.ok and "refused" in res.error
+
+
+def test_caller_ssh_options_come_first():
+    import ssh_exec
+    cmd = ssh_exec._base_cmd({"target": "h"}, ssh_exec.SSHConfig(
+        ssh_opts=["ConnectTimeout=30"]))
+    assert cmd[1:3] == ["-o", "ConnectTimeout=30"]
+
+
+def test_verify_sees_formulas_with_attributes(tmp_path):
+    import zipfile
+    import xlsx_safe
+    p = tmp_path / "f.xlsx"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("xl/worksheets/sheet1.xml", '<c><f t="array" ref="A1">1</f></c>')
+    assert xlsx_safe.verify(str(p)) == {"xl/worksheets/sheet1.xml": 1}

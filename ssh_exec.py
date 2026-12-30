@@ -122,7 +122,8 @@ def parse_hosts(path):
 
     Blank lines and #comments (including inline) are ignored.
     Returns [{"target","user","port"}]. IPv6-safe: only a trailing :digits is
-    treated as a port.
+    treated as a port, and an IPv6 address with a port is written
+    `[fd00::1]:2222`.
     """
     out = []
     with open(path) as fh:
@@ -133,15 +134,22 @@ def parse_hosts(path):
             user = port = None
             if "@" in line:
                 user, line = line.split("@", 1)
+            line = line.strip()
+            b = re.match(r"^\[([0-9A-Fa-f:.]+(?:%[\w.-]+)?)\](?::(\d+))?$", line)
             m = re.match(r"^(.*):(\d+)$", line)
-            if m and m.group(1).count(":") == 0:
+            if b:
+                line, port = b.group(1), b.group(2)
+            elif m and m.group(1).count(":") == 0:
                 line, port = m.group(1), m.group(2)
             out.append({"target": line.strip(), "user": user, "port": port})
     return out
 
 
 def host_label(h):
-    return ((h["user"] + "@") if h.get("user") else "") + h["target"] + \
+    target = h["target"]
+    if h.get("port") and ":" in target:
+        target = "[%s]" % target
+    return ((h["user"] + "@") if h.get("user") else "") + target + \
            ((":" + str(h["port"])) if h.get("port") else "")
 
 
@@ -149,8 +157,10 @@ def _base_cmd(host, cfg):
     cmd = []
     if cfg.ssh_pass is not None:
         cmd += ["sshpass", "-e"]          # reads SSHPASS env var, never argv
-    cmd += ["ssh",
-            "-o", "ConnectTimeout=%d" % cfg.connect_timeout,
+    cmd.append("ssh")
+    for o in cfg.ssh_opts:                # first value wins in ssh, so the
+        cmd += ["-o", o]                  # caller's options go first
+    cmd += ["-o", "ConnectTimeout=%d" % cfg.connect_timeout,
             "-o", "StrictHostKeyChecking=%s" % cfg.host_key_checking]
     if cfg.ssh_pass is None:
         cmd += ["-o", "BatchMode=yes"]    # fail fast instead of prompting
@@ -162,8 +172,6 @@ def _base_cmd(host, cfg):
     port = host.get("port") or cfg.port
     if port:
         cmd += ["-p", str(port)]
-    for o in cfg.ssh_opts:
-        cmd += ["-o", o]
     user = host.get("user") or cfg.user
     cmd.append(("%s@%s" % (user, host["target"])) if user else host["target"])
     return cmd
@@ -177,6 +185,10 @@ def _exec(cmd, data, timeout, env):
 def run_one(host, script, cfg):
     """Run `script` (a shell script, as text) on one host. Returns Result."""
     label = host_label(host)
+    for part in (host["target"], host.get("user") or cfg.user or ""):
+        # ssh would read a leading "-" as an option, not as a host name
+        if part.startswith("-") or re.search(r"\s", part):
+            return Result(label, error="refused: %r is not a host or user name" % part)
     base = _base_cmd(host, cfg)
     env = {**os.environ, "SSHPASS": cfg.ssh_pass} if cfg.ssh_pass is not None else None
     data = script.encode() if isinstance(script, str) else script
@@ -242,7 +254,22 @@ def _result(label, r):
     if r.returncode == 0:
         return Result(label, ok=True, stdout=out, stderr=err, rc=r.returncode)
     return Result(label, ok=False, stdout=out, stderr=err, rc=r.returncode,
-                  error=(err.strip().splitlines() or ["exit %d" % r.returncode])[0])
+                  error=_reason(err, r.returncode))
+
+
+# Lines ssh prints that never explain a failure.
+_NOISE = re.compile(r"^(Warning: Permanently added|\*\* |Connection to \S+ closed)")
+
+
+def _reason(err, rc):
+    """The line of stderr that explains the failure.
+
+    Warnings and login banners come first and the real cause last, both from
+    ssh ("Host key verification failed.") and from sudo.
+    """
+    lines = [s for s in (x.strip() for x in err.splitlines())
+             if s and not _NOISE.match(s)]
+    return lines[-1] if lines else "exit %d" % rc
 
 
 def run_fleet(hosts, script, cfg, workers=8, on_result=None):

@@ -4,6 +4,50 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-30
+
+### Security
+
+- Backups, results and reports are readable by their owner only. The backups
+  contain files that only root can read on their host.
+- Everything from the plan or a host is escaped before it is printed or written
+  to Excel.
+- An sshd config file with an unusual name is refused before it is edited, and
+  host names that start with `-` or contain spaces never reach `ssh`.
+
+### Changed
+
+- A host that is already stricter than the plan is compliant and is not offered
+  the looser value.
+- `reverted` is reported only after the files on the host were compared with the
+  backup. Otherwise the item is `failed`.
+- A sysctl value that a later file overrides at boot is `failed`, and the file is
+  named. The prompt shows it too.
+- A plan dated in the future needs `--force`.
+- Run ids are in UTC, and the latest run is chosen by its date.
+- `--ssh-opt` values take precedence over the defaults.
+
+### Added
+
+- A key that is missing from `login.defs` can be approved and is added.
+- `--fix-shadowed` also works on hosts whose effective value is already right.
+- Old sshd directive names, and `Include` with `=`, quotes or several levels.
+- IPv6 targets with a port: `[fd00::1]:2222`.
+
+### Fixed
+
+- A failure while saving a sysctl or login.defs change is noticed, and a refused
+  sysctl value is no longer left for the next boot.
+- The sshd files are compared with their backup right before the edit, and
+  nothing is edited unless the backup and the watchdog are in place.
+- A `Match` block in an included file ends with that file.
+- An inserted sshd directive no longer moves the other edits by a line.
+- `file_mode` items from linux-audit, which records the mode without the owner,
+  are no longer shown as drifted.
+- Rollback restores setuid and setgid bits, goes backwards through the changes,
+  uses numeric owners and lists what it could not restore.
+- Hosts that were not checked are no longer shown as unreachable.
+
 ## [1.2.0] - 2026-12-30
 
 ### Security

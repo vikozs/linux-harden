@@ -14,8 +14,9 @@ is spreadsheet formula injection, and it fires when a human opens the report.
 
 Usage
 -----
-    from xlsx_safe import guard, sweep, verify, repair
+    from xlsx_safe import clean, guard, sweep, verify, repair
 
+    ws.append([clean(v) for v in row])
     cell = ws.cell(row=r, column=c, value=untrusted_value)
     guard(cell)                 # per-cell, at write time
 
@@ -49,21 +50,38 @@ than one character:
 So for .xlsx the '=' prefix is the only thing that causes the repair warning,
 and an explicit string type (t="s") stops Excel evaluating the cell at all.
 
-The '+', '-', '@' prefixes are still checked by guard() on purpose: they ARE
-live injection vectors in **CSV**, where there is no per-cell type metadata and
-Excel infers the type at import time. If the same data can ever be routed to CSV
-(export button, pandas.to_csv, a downstream job), you want those neutralised too.
-Cheap insurance; no downside.
+The '+', '-', '@' prefixes are live injection vectors in **CSV**, where there is
+no per-cell type metadata and Excel infers the type at import time. A string
+type protects the .xlsx only: guard() does not change the text, so a sheet that
+is exported to CSV is NOT protected. Neutralise the values yourself there.
+
+Control characters other than tab and newline are illegal in .xlsx and make
+openpyxl raise in the middle of a report. clean() replaces them; use it on every
+value that comes from a remote host.
 """
 
 import re
 import sys
 import zipfile
 
-__all__ = ["guard", "sweep", "verify", "repair", "safe_sheet_name", "TRIGGERS"]
+__all__ = ["clean", "guard", "sweep", "verify", "repair", "safe_sheet_name", "TRIGGERS"]
 
 # Leading characters that Excel/Sheets/LibreOffice may evaluate.
 TRIGGERS = ("=", "+", "-", "@")
+
+
+_ILLEGAL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\ufffe\uffff]")
+
+
+def clean(value):
+    """Return `value` with characters that .xlsx cannot hold replaced by "?".
+
+    Longer text than a cell can hold (32767 characters) is cut. Anything that is
+    not a string is returned unchanged.
+    """
+    if not isinstance(value, str):
+        return value
+    return _ILLEGAL.sub("?", value)[:32767]
 
 
 def guard(cell):
@@ -104,7 +122,7 @@ def verify(path):
         for name in z.namelist():
             if name.startswith("xl/worksheets/") and name.endswith(".xml"):
                 data = z.read(name)
-                c = data.count(b"<f>")
+                c = len(re.findall(rb"<f[\s>/]", data))
                 if c:
                     hits[name] = c
     return hits
