@@ -13,8 +13,9 @@ Safety model
   * Every observed value is re-verified on the host before anything is applied.
     A host that drifted since the audit is prompted about, never assumed.
     A value that cannot be verified is skipped, never guessed.
-  * Every file is backed up to the LOCAL machine before it is modified
-    (backups/<run-id>/ + manifest.json). --rollback restores from it.
+  * Every file is copied to the LOCAL machine and recorded in the manifest
+    before it is modified (backups/<run-id>/ + manifest.json). If that fails,
+    the host is not changed. --rollback restores from it.
   * Anything that touches sshd is guarded three ways: `sshd -t` before reload,
     reload (not restart), and a watchdog on the host that restores the previous
     config automatically unless a fresh SSH session confirms within
@@ -52,8 +53,8 @@ import time
 
 from ssh_exec import SSHConfig, run_one
 
-__version__ = "1.1.0"
-BUILD = "2026-07-23.sshd-include-topology"
+__version__ = "1.2.0"
+BUILD = "2026-12-30.backup-before-change"
 
 PLAN_SCHEMA = "linux-audit.remediation-plan"
 PLAN_MAJOR = 1
@@ -84,9 +85,13 @@ BAD_FIRST = (S_FAILED, S_REVERTED, S_DRIFT, S_UNVERIFIED, S_SKIPPED,
 
 # Values/keys are interpolated into remote shell; they originate from audited
 # hosts, so they are untrusted. Anything outside these charsets is refused.
-SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:@/,\-]+$")
-SAFE_KEY = re.compile(r"^[A-Za-z0-9_.\-]+$")
-SAFE_PATH = re.compile(r"^/[A-Za-z0-9_.\-/]+$")
+# \Z, not $: the latter also matches before a trailing newline. A key must not
+# look like an option.
+SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:@/,\-]+\Z")
+SAFE_KEY = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.\-]*\Z")
+SAFE_PATH = re.compile(r"^/[A-Za-z0-9_.\-/]+\Z")
+SAFE_MODE = re.compile(r"^0?[0-7]{3,4}\Z")
+SAFE_OWNER = re.compile(r"^[a-z_][a-z0-9_-]*\$?\Z")
 
 SSHD_DIR = "/etc/ssh"
 SSHD_CONFIG = "/etc/ssh/sshd_config"
@@ -145,7 +150,29 @@ def load_plan(path, force=False, now=None):
             "plan is %.1f days old (generated %s). The fleet has likely "
             "changed. Re-run linux-audit, or pass --force to proceed anyway."
             % (age_days, generated))
+    reject_ambiguous(plan)
     return plan
+
+
+def reject_ambiguous(plan):
+    """Refuse a plan where one approval could cover two different changes.
+
+    Decisions are stored per (key, host), so both have to be unique.
+    """
+    hosts = set()
+    for h in plan.get("hosts", []):
+        host = str(h.get("host") or "")
+        if not host or host.startswith("-"):
+            raise PlanError("invalid host name %r in the plan" % host)
+        if host in hosts:
+            raise PlanError("host %r is in the plan more than once" % host)
+        hosts.add(host)
+        keys = set()
+        for it in h.get("remediation", []):
+            if it.get("key") in keys:
+                raise PlanError("host %r has more than one item with key %r"
+                                % (host, it.get("key")))
+            keys.add(it.get("key"))
 
 
 def plan_age_days(generated, now=None):
@@ -167,21 +194,25 @@ def plan_age_days(generated, now=None):
 # --------------------------------------------------------------------------
 
 def group_items(plan):
-    """Group remediation items by `key` across hosts.
+    """Group remediation items by `key` and exact action across hosts.
+
+    One approval covers one group, so every host in it gets the same change.
 
     Returns a list of group dicts sorted: executable first, non-disruptive
     first, then by check_id. Each group:
       {key, check_id, title, result, expected, disruptive, requires_reboot,
-       caution, action_type, supported, hosts: [{host, item}]}
+       caution, action, action_type, supported, hosts: [{host, item}]}
     """
     groups = {}
     for h in plan.get("hosts", []):
         for it in h.get("remediation", []):
             action = it.get("action") or {}
             atype = action.get("type")
-            g = groups.get(it["key"])
+            gid = (it["key"], json.dumps([action, it.get("expected")],
+                                         sort_keys=True))
+            g = groups.get(gid)
             if g is None:
-                g = groups[it["key"]] = {
+                g = groups[gid] = {
                     "key": it["key"],
                     "check_id": it.get("check_id"),
                     "title": it.get("title"),
@@ -190,6 +221,7 @@ def group_items(plan):
                     "disruptive": False,
                     "requires_reboot": bool(it.get("requires_reboot")),
                     "caution": it.get("caution"),
+                    "action": action,
                     "action_type": atype,
                     "supported": atype in SUPPORTED,
                     "hosts": [],
@@ -201,6 +233,32 @@ def group_items(plan):
     return sorted(groups.values(),
                   key=lambda g: (not g["supported"], g["disruptive"],
                                  str(g["check_id"] or ""), g["key"]))
+
+
+def shown(v):
+    """Text from the plan or a host, made safe to print on a terminal."""
+    return "".join(c if c.isprintable() else "?" for c in str(v))
+
+
+def describe_action(action):
+    """The exact change, in the words of the command that will make it."""
+    a = action or {}
+    t = a.get("type")
+    if t == "sshd_config":
+        text = "sshd: %s %s" % (a.get("directive"), a.get("value"))
+    elif t == "sysctl":
+        text = "sysctl: %s = %s (persisted in %s)" % (
+            a.get("key"), a.get("value"), SYSCTL_FILE)
+    elif t == "login_defs":
+        text = "%s: %s %s" % (LOGIN_DEFS, a.get("key"), a.get("value"))
+    elif t == "file_mode":
+        text = "chmod %s %s" % (a.get("mode"), a.get("path"))
+        if a.get("owner") or a.get("group"):
+            text += ", chown %s:%s" % (a.get("owner") or "",
+                                       a.get("group") or "")
+    else:
+        text = str(t)
+    return shown(text)
 
 
 def parse_target(s):
@@ -276,11 +334,10 @@ def unsafe_reason(item):
     elif t == "file_mode":
         if not SAFE_PATH.match(str(a.get("path") or "")):
             return "unsafe path %r" % a.get("path")
-        if not re.match(r"^0?[0-7]{3,4}$", str(a.get("mode") or "")):
+        if not SAFE_MODE.match(str(a.get("mode") or "")):
             return "unsafe mode %r" % a.get("mode")
         for f in ("owner", "group"):
-            if a.get(f) is not None and \
-                    not re.match(r"^[a-z_][a-z0-9_-]*\$?$", str(a[f])):
+            if a.get(f) is not None and not SAFE_OWNER.match(str(a[f])):
                 return "unsafe %s %r" % (f, a[f])
     return None
 
@@ -341,7 +398,11 @@ def build_verify_script(items):
         a = it.get("action") or {}
         t = a.get("type")
         lines.append("emit %d" % i)
-        if t == "sshd_config":
+        if unsafe_reason(it):
+            # Not even read: `sysctl -n key=value` writes. The item is refused
+            # before the prompt.
+            lines.append(":")
+        elif t == "sshd_config":
             lines.append(":")  # value read from the sshdT section
         elif t == "sysctl":
             lines.append("sysctl -n %s 2>/dev/null || true"
@@ -356,7 +417,8 @@ def build_verify_script(items):
                 % (sh_quote(str(a.get("key", "")).upper()),
                    sh_quote(LOGIN_DEFS)))
         elif t == "file_mode":
-            lines.append("stat -c '%%a %%U %%G' %s 2>/dev/null || true"
+            # -L: chmod follows a symlink, so the target's mode is what counts.
+            lines.append("stat -L -c '%%a %%U %%G' %s 2>/dev/null || true"
                          % sh_quote(a.get("path")))
         else:
             lines.append(":")
@@ -598,7 +660,7 @@ def probe_expr(item):
         return ("awk 'toupper($1)==\"%s\"{v=$2} END{print v}' %s 2>/dev/null"
                 % (str(a.get("key", "")).upper(), LOGIN_DEFS))
     if t == "file_mode":
-        return "stat -c '%%a %%U %%G' %s 2>/dev/null" % sh_quote(a.get("path"))
+        return "stat -L -c '%%a %%U %%G' %s 2>/dev/null" % sh_quote(a.get("path"))
     return ":"
 
 
@@ -639,6 +701,8 @@ def apply_cmds(item):
         if a.get("owner"):
             own = a["owner"] + ((":" + a["group"]) if a.get("group") else "")
             cmds.append("chown %s %s" % (own, path))
+        elif a.get("group"):
+            cmds.append("chgrp %s %s" % (a["group"], path))
         return cmds
     raise ValueError("no executor for action type %r" % t)
 
@@ -646,26 +710,13 @@ def apply_cmds(item):
 def build_apply_script(items):
     """One round trip applying every (non-sshd) item on a host.
 
-    Per item the script emits FILE/MODE/B64 (the pre-change backup), PRIOR,
-    RC and POST lines inside an @@ITEM block.
+    Per item the script emits PRIOR, RC and POST lines inside an @@ITEM block.
+    The backups were already pulled by pull_backups().
     """
     out = ["export LC_ALL=C"]
     for i, it in enumerate(items):
-        path = item_paths(it)[0]
         probe = probe_expr(it)
-        is_stat_only = (it.get("action") or {}).get("type") == "file_mode"
         out.append("echo '@@ITEM %d'" % i)
-        out.append("echo 'FILE %s'" % path)
-        if is_stat_only:
-            out.append("echo 'MODE -'")
-            out.append("echo 'B64 -'")
-        else:
-            out.append(
-                "if [ -f %s ]; then "
-                "echo \"MODE $(stat -c '%%a:%%U:%%G' %s 2>/dev/null)\"; "
-                "printf 'B64 '; base64 %s | tr -d '\\n'; printf '\\n'; "
-                "else echo 'MODE -'; echo 'B64 -'; echo 'MISSING 1'; fi"
-                % (sh_quote(path), sh_quote(path), sh_quote(path)))
         out.append('echo "PRIOR $(%s)"' % probe)
         out.append("if ( set -e")
         out.extend("  " + c for c in apply_cmds(it))
@@ -703,9 +754,12 @@ def build_sshd_script(edits, token, watchdog):
     the main config. Every file touched is backed up, and the watchdog
     restores all of them together.
 
-    Sequence on the host: back up each file, rewrite the addressed lines,
-    `sshd -t` (restore + bail on failure), arm the watchdog, reload, dump
-    `sshd -T` for the post-check.
+    Sequence on the host: back up each file, arm the watchdog, rewrite the
+    addressed lines, `sshd -t`, reload, dump `sshd -T` for the post-check. If
+    the check or the reload fails, everything is restored right away.
+
+    The flag file says who may act. Restoring and disarming both start with
+    renaming it, so exactly one of them happens.
     """
     files = []
     for e in edits:
@@ -721,18 +775,34 @@ def build_sshd_script(edits, token, watchdog):
     q = sh_quote
 
     out = ["export LC_ALL=C",
-           "SSHD=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)"]
-    for i, f in enumerate(files):
-        out += [
-            "echo '@@ITEM bk%d'" % i,
-            "echo 'FILE %s'" % f,
-            "if [ -f %s ]; then echo \"MODE $(stat -c '%%a:%%U:%%G' %s)\"; "
-            "printf 'B64 '; base64 %s | tr -d '\\n'; printf '\\n'; "
-            "cp -p %s %s; else echo 'MODE -'; echo 'B64 -'; "
-            "echo 'MISSING 1'; fi" % (q(f), q(f), q(f), q(f), q(bk[f])),
-        ]
+           "SSHD=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)",
+           "echo '@@ITEM meta'"]
+    for f in files:
+        out.append("cp -p %s %s || { echo 'RESULT backup-fail'; "
+                   "rm -f %s; printf '@@END\\n'; exit 0; }"
+                   % (q(f), q(bk[f]), " ".join(q(b) for b in bk.values())))
 
-    out.append("echo '@@ITEM meta'")
+    # Restores EVERY touched file, not just the main config.
+    restore = ["cp -p %s %s" % (q(bk[f]), q(f)) for f in files]
+    cleanup = "rm -f %s" % " ".join(
+        q(p) for p in [flag, flag + ".fired", flag + ".done", wd]
+        + list(bk.values()))
+
+    out += ["touch %s" % flag, "cat > %s <<'LHWD'" % wd,
+            "sleep %d" % watchdog,
+            "if mv %s %s.fired 2>/dev/null; then" % (flag, flag)]
+    out += ["  " + c for c in restore]
+    out += ["  %s >/dev/null 2>&1" % RELOAD_SSHD,
+            "fi",
+            cleanup,
+            "LHWD",
+            "nohup bash %s >/dev/null 2>&1 &" % wd]
+
+    # Back to the old state now, unless the watchdog got there first.
+    out.append("undo(){ if mv %s %s.done 2>/dev/null; then" % (flag, flag))
+    out += ["  " + c for c in restore]
+    out.append("fi; }")
+
     for e in edits:
         line = "%s %s" % (e["directive"], e["value"])
         if e["targets"]:
@@ -745,32 +815,22 @@ def build_sshd_script(edits, token, watchdog):
         else:
             out.append("printf '\\n%%s\\n' '%s' >> %s" % (line, q(SSHD_CONFIG)))
 
-    out.append('if ! "$SSHD" -t >%s 2>&1; then' % err)
-    for f in files:
-        out.append("  [ -f %s ] && cp -p %s %s" % (q(bk[f]), q(bk[f]), q(f)))
     out += [
-        "  rm -f %s" % " ".join(q(bk[f]) for f in files),
+        'if ! "$SSHD" -t >%s 2>&1; then' % err,
+        "  undo",
         "  echo 'RESULT syntax-fail'",
         "  cat %s; rm -f %s" % (err, err),
         "  printf '@@END\\n'; exit 0",
         "fi",
         "rm -f %s" % err,
-        "touch %s" % flag,
-    ]
-
-    # Watchdog: restores EVERY touched file, not just the main config.
-    out.append("cat > %s <<'LHWD'" % wd)
-    out.append("sleep %d" % watchdog)
-    out.append("if [ -f %s ]; then" % flag)
-    for f in files:
-        out.append("  [ -f %s ] && cp -p %s %s" % (q(bk[f]), q(bk[f]), q(f)))
-    out += ["  %s >/dev/null 2>&1" % RELOAD_SSHD,
-            "fi",
-            "rm -f %s %s %s" % (flag, " ".join(q(bk[f]) for f in files), wd),
-            "LHWD"]
-    out += [
-        "nohup bash %s >/dev/null 2>&1 &" % wd,
-        "%s >/dev/null 2>&1" % RELOAD_SSHD,
+        # sshd -T reads the files, so it cannot tell that the running daemon
+        # kept its old settings. Only the exit status of the reload can.
+        "if ! %s >/dev/null 2>&1; then" % RELOAD_SSHD,
+        "  undo",
+        "  %s >/dev/null 2>&1" % RELOAD_SSHD,
+        "  echo 'RESULT reload-fail'",
+        "  printf '@@END\\n'; exit 0",
+        "fi",
         "echo 'RESULT reloaded'",
         "echo '@@ITEM sshdT'",
         '"$SSHD" -T 2>/dev/null || true',
@@ -782,10 +842,17 @@ def build_sshd_script(edits, token, watchdog):
 
 
 def build_sshd_confirm_script(paths):
-    """Disarm the watchdog after a successful connectivity probe."""
-    return "rm -f %s %s %s\n" % (
-        paths["flag"], " ".join(sh_quote(b) for b in paths["backups"]),
-        paths["wd"])
+    """Disarm the watchdog after a successful connectivity probe.
+
+    Fails when the watchdog has already fired. Safe to repeat: a lost reply to
+    the first attempt leaves the .done marker, which the watchdog removes.
+    """
+    flag = paths["flag"]
+    return ("if mv %s %s.done 2>/dev/null || [ -e %s.done ]; then\n"
+            "  rm -f %s\n"
+            "else echo 'WATCHDOG-FIRED'; exit 3; fi\n"
+            % (flag, flag, flag,
+               " ".join(sh_quote(b) for b in paths["backups"])))
 
 
 def clone_cfg(cfg, escalate=None):
@@ -798,6 +865,17 @@ def clone_cfg(cfg, escalate=None):
     c.ssh_pass = cfg.ssh_pass
     c.sudo_pass = cfg.sudo_pass
     return c
+
+
+def probe_login(host, cfg):
+    """Can somebody still log in? Always a new connection.
+
+    With ControlMaster in ~/.ssh/config, ssh would reuse the open one, which
+    works no matter what sshd now accepts. ssh takes the first value it gets.
+    """
+    c = clone_cfg(cfg, escalate="none")
+    c.ssh_opts = ["ControlMaster=no", "ControlPath=none"] + c.ssh_opts
+    return run_one(parse_target(host), "true", c)
 
 
 # --------------------------------------------------------------------------
@@ -823,27 +901,44 @@ class BackupStore:
             "hosts": {},
         }
         self._lock = threading.Lock()
+        self._seen = set()
+
+    def _add(self, host, kind, name, entry):
+        """Record an entry and put the manifest on disk.
+
+        Only the first state of a thing counts. A later one already contains
+        this run's own changes.
+        """
+        with self._lock:
+            if (host, kind, name) in self._seen:
+                return
+            self._entries(host).append(entry)
+            self._save()
+            self._seen.add((host, kind, name))
 
     def _entries(self, host):
         return self.manifest["hosts"].setdefault(host, [])
 
-    def add_file(self, host, path, b64, mode):
+    def add_file(self, host, path, b64, mode, sshd=False):
         """Store a pre-change file backup pulled from the host."""
-        if not b64 or b64 == "-":
+        if b64 is None or b64 == "-":
             return None
         try:
             blob = base64.b64decode(b64)
         except (ValueError, TypeError):
             return None
         rel = os.path.join(_san(host), _san(path))
+        if (host, "file", path) in self._seen:
+            return rel
         full = os.path.join(self.dir, rel)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "wb") as fh:
             fh.write(blob)
-        with self._lock:
-            self._entries(host).append(
-                {"type": "file", "path": path, "local": rel,
-                 "mode": mode if mode and mode != "-" else None})
+        entry = {"type": "file", "path": path, "local": rel,
+                 "mode": mode if mode and mode != "-" else None}
+        if sshd:
+            entry["sshd"] = True
+        self._add(host, "file", path, entry)
         return rel
 
     def add_absent(self, host, path):
@@ -853,25 +948,92 @@ class BackupStore:
         but leaves /etc/sysctl.d/60-linux-harden.conf behind, so the hardened
         value silently returns on the next reboot.
         """
-        with self._lock:
-            self._entries(host).append({"type": "absent_file", "path": path})
+        self._add(host, "file", path, {"type": "absent_file", "path": path})
 
     def add_stat(self, host, path, prior):
-        with self._lock:
-            self._entries(host).append(
-                {"type": "file_mode", "path": path, "prior": prior})
+        self._add(host, "stat", path,
+                  {"type": "file_mode", "path": path, "prior": prior})
 
     def add_sysctl(self, host, key, prior):
-        with self._lock:
-            self._entries(host).append(
-                {"type": "sysctl", "key": key, "prior": prior})
+        self._add(host, "sysctl", key,
+                  {"type": "sysctl", "key": key, "prior": prior})
 
     def save(self):
+        with self._lock:
+            return self._save()
+
+    def _save(self):
+        """Replace the manifest in one step, so that it is always readable."""
         os.makedirs(self.dir, exist_ok=True)
-        with open(os.path.join(self.dir, "manifest.json"), "w",
-                  encoding="utf-8") as fh:
+        path = os.path.join(self.dir, "manifest.json")
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
             json.dump(self.manifest, fh, indent=2)
-        return os.path.join(self.dir, "manifest.json")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(path + ".tmp", path)
+        return path
+
+
+def build_backup_script(wants):
+    """Read-only script that prints the state named by `wants`.
+
+    wants: [("file", path) | ("stat", path) | ("sysctl", key), ...]
+    """
+    out = ["export LC_ALL=C"]
+    for i, (kind, name) in enumerate(wants):
+        q = sh_quote(name)
+        out.append("echo '@@ITEM %d'" % i)
+        if kind == "file":
+            out.append(
+                "if [ -f %s ]; then "
+                "echo \"MODE $(stat -L -c '%%a:%%U:%%G' %s 2>/dev/null)\"; "
+                "printf 'B64 '; base64 %s | tr -d '\\n'; printf '\\n'; "
+                "[ -r %s ] && echo 'RC 0'; "
+                "elif [ ! -e %s ] && [ ! -L %s ]; then echo 'MISSING 1'; fi"
+                % (q, q, q, q, q, q))
+        elif kind == "stat":
+            out.append("echo \"PRIOR $(stat -L -c '%%a %%U %%G' %s "
+                       "2>/dev/null)\"" % q)
+        else:
+            out.append('echo "PRIOR $(sysctl -n %s 2>/dev/null)"' % q)
+    out.append("printf '@@END\\n'")
+    return "\n".join(out) + "\n"
+
+
+def pull_backups(host, wants, cfg, store, sshd=False):
+    """Copy the current state to this machine, before anything is changed.
+
+    Returns (error, files): files is {path: text}. With an error the caller
+    must not touch the host, because the change could not be rolled back.
+    """
+    wants = sorted(set(wants))
+    res = run_one(parse_target(host), build_backup_script(wants), cfg)
+    if not res.ok:
+        return "connection failed: %s" % res.error, {}
+    info, complete = parse_apply_output(res.stdout)
+    if not complete:
+        return "output truncated", {}
+    files = {}
+    try:
+        for i, (kind, name) in enumerate(wants):
+            sec = info.get(str(i), {})
+            if kind == "file" and sec.get("missing") == "1":
+                store.add_absent(host, name)
+            elif kind == "file":
+                if sec.get("rc") != "0" or not store.add_file(
+                        host, name, sec.get("b64"), sec.get("mode"), sshd):
+                    return "could not read %s" % name, {}
+                files[name] = base64.b64decode(sec["b64"]).decode(
+                    "utf-8", "replace")
+            elif not sec.get("prior"):
+                return "could not read %s" % name, {}
+            elif kind == "stat":
+                store.add_stat(host, name, sec["prior"])
+            else:
+                store.add_sysctl(host, name, sec["prior"])
+    except OSError as e:
+        return "cannot write the local backup: %s" % e, {}
+    return None, files
 
 
 # --------------------------------------------------------------------------
@@ -928,12 +1090,14 @@ def approve(groups, fleet_state, input_fn=input, echo=print,
             continue
 
         echo("")
-        echo("[%d/%d] %s  %s" % (n, total, g["check_id"] or "-", g["title"]))
+        echo("[%d/%d] %s  %s" % (n, total, shown(g["check_id"] or "-"),
+                                 shown(g["title"])))
         echo("      key: %s   action: %s   expected: %s%s"
-             % (g["key"], g["action_type"], g["expected"],
+             % (shown(g["key"]), g["action_type"], shown(g["expected"]),
                 "   DISRUPTIVE" if g["disruptive"] else ""))
+        echo("      change: %s" % describe_action(g["action"]))
         if g["caution"]:
-            echo("      CAUTION: %s" % g["caution"])
+            echo("      CAUTION: %s" % shown(g["caution"]))
         if pw_login and g["action_type"] == "sshd_config" and \
                 str((g["hosts"][0]["item"].get("action") or {})
                     .get("directive", "")).lower() in PW_LOCKOUT:
@@ -949,7 +1113,8 @@ def approve(groups, fleet_state, input_fn=input, echo=print,
                 if item is not None:
                     note = "  " + sshd_target_note(
                         item, st.get("sshd_tree"), fix_shadowed)
-            echo("        %-40s observed: %s%s" % (host, cur, note))
+            echo("        %-40s observed: %s%s"
+                 % (shown(host), shown(cur), note))
         for host, cur in drifted:
             echo("        %-40s DRIFTED: now %r (audit saw something else)"
                  % (host, cur))
@@ -977,7 +1142,7 @@ def approve(groups, fleet_state, input_fn=input, echo=print,
         else:  # select
             for host, cur in candidates:
                 a2 = norm(input_fn("    %s (observed %s)? [y/N]: "
-                                   % (host, cur)))
+                                   % (host, shown(cur))))
                 if a2 in ("y", "yes"):
                     chosen.add(host)
         # drift is always confirmed per host, even after a fleet-wide yes
@@ -989,7 +1154,8 @@ def approve(groups, fleet_state, input_fn=input, echo=print,
             if a2 in ("y", "yes"):
                 chosen.add(host)
         if chosen:
-            approved[g["key"]] = chosen
+            # The same key can have several groups, one per distinct action.
+            approved.setdefault(g["key"], set()).update(chosen)
 
     return approved, auto, quit_early
 
@@ -1015,56 +1181,82 @@ def apply_host(host, items, cfg, store, watchdog, sshd_tree=None,
     """Apply approved items on one host. Returns {key: (status, detail,
     prior, post)}. Never raises for host-level problems."""
     outcome = {}
-    plain = [it for it in items
+    todo = []
+    for it in items:
+        # Checked before the prompt too. This is the last stop before a root
+        # shell, so it does not rely on that.
+        reason = unsafe_reason(it)
+        if reason:
+            outcome[it["key"]] = (S_FAILED, "refused: " + reason, None, None)
+        else:
+            todo.append(it)
+    plain = [it for it in todo
              if (it.get("action") or {}).get("type") != "sshd_config"]
-    sshd = [it for it in items
+    sshd = [it for it in todo
             if (it.get("action") or {}).get("type") == "sshd_config"]
 
     if plain:
-        res = run_one(parse_target(host), build_apply_script(plain), cfg)
-        if not res.ok:
-            for it in plain:
-                outcome[it["key"]] = (S_FAILED,
-                                      "apply connection failed: %s"
-                                      % res.error, None, None)
-        else:
-            info, complete = parse_apply_output(res.stdout)
-            for i, it in enumerate(plain):
-                sec = info.get(str(i))
-                a = it.get("action") or {}
-                prior = sec.get("prior") if sec else None
-                post = sec.get("post") if sec else None
-                # Store whatever backup material arrived, even on a truncated
-                # run: a partial backup is worth far more than none.
-                if sec is not None:
-                    if a.get("type") == "file_mode":
-                        store.add_stat(host, a.get("path"), prior)
-                    elif sec.get("missing") == "1":
-                        store.add_absent(host, item_paths(it)[0])
-                    else:
-                        store.add_file(host, item_paths(it)[0],
-                                       sec.get("b64"), sec.get("mode"))
-                    if a.get("type") == "sysctl":
-                        store.add_sysctl(host, a.get("key"), prior)
-                if sec is None or not complete:
-                    outcome[it["key"]] = (
-                        S_FAILED, "apply output truncated; state unknown — "
-                        "verify this host manually", prior, post)
-                    continue
-                if sec.get("rc") != "0":
-                    outcome[it["key"]] = (S_FAILED, "apply command failed",
-                                          prior, post)
-                elif compliant(it, post):
-                    outcome[it["key"]] = (S_APPLIED, None, prior, post)
-                else:
-                    outcome[it["key"]] = (
-                        S_FAILED, "post-check mismatch: value is %r after "
-                        "apply" % post, prior, post)
-
+        outcome.update(apply_plain(host, plain, cfg, store))
     if sshd:
         outcome.update(apply_sshd(host, sshd, cfg, store, watchdog,
                                   sshd_tree, fix_shadowed))
     return outcome
+
+
+def apply_plain(host, items, cfg, store):
+    """Back up, then apply everything that is not sshd, in one round trip."""
+    outcome = {}
+    wants = []
+    for it in items:
+        a = it.get("action") or {}
+        if a.get("type") == "file_mode":
+            wants.append(("stat", a["path"]))
+        else:
+            wants.append(("file", item_paths(it)[0]))
+        if a.get("type") == "sysctl":
+            wants.append(("sysctl", a["key"]))
+    error, _files = pull_backups(host, wants, cfg, store)
+    if error:
+        for it in items:
+            outcome[it["key"]] = (S_FAILED, "backup failed, host not changed: "
+                                  + error, None, None)
+        return outcome
+
+    res = run_one(parse_target(host), build_apply_script(items), cfg)
+    info, complete = parse_apply_output(res.stdout)
+    for i, it in enumerate(items):
+        sec = info.get(str(i), {})
+        prior, post = sec.get("prior"), sec.get("post")
+        if not res.ok or not complete:
+            outcome[it["key"]] = (
+                S_FAILED, "apply did not finish (%s); state unknown. Verify "
+                "this host or restore it with --rollback"
+                % (res.error or "output truncated"), prior, post)
+        elif sec.get("rc") != "0":
+            outcome[it["key"]] = (S_FAILED, "apply command failed",
+                                  prior, post)
+        elif compliant(it, post):
+            outcome[it["key"]] = (S_APPLIED, None, prior, post)
+        else:
+            outcome[it["key"]] = (
+                S_FAILED, "post-check mismatch: value is %r after "
+                "apply" % post, prior, post)
+    return outcome
+
+
+def stale_sshd_target(edits, files):
+    """An edit whose line no longer holds its directive, or None.
+
+    Line numbers come from the verification pass, and the operator may have
+    taken a while to answer the prompts.
+    """
+    for e in edits:
+        for path, lineno in e["targets"]:
+            lines = files.get(path, "").splitlines()
+            if lineno > len(lines) or \
+                    sshd_tokens(lines[lineno - 1])[0] != e["directive"].lower():
+                return "%s:%d" % (path, lineno)
+    return None
 
 
 def apply_sshd(host, items, cfg, store, watchdog, tree=None,
@@ -1088,19 +1280,29 @@ def apply_sshd(host, items, cfg, store, watchdog, tree=None,
     token = base64.urlsafe_b64encode(os.urandom(6)).decode().rstrip("=")
     script, paths = build_sshd_script(edits, token, watchdog)
 
+    error, files = pull_backups(
+        host, [("file", p) for p in paths["files"]], cfg, store, sshd=True)
+    if not error:
+        moved = stale_sshd_target(edits, files)
+        if moved:
+            error = "%s changed since it was verified; run again" % moved
+    if error:
+        for it in items:
+            outcome[it["key"]] = (S_FAILED, "host not changed: " + error,
+                                  None, None)
+        return outcome
+
     res = run_one(parse_target(host), script, cfg)
     if not res.ok:
         for it in items:
-            outcome[it["key"]] = (S_FAILED, "sshd apply connection failed: %s"
-                                  % res.error, None, None)
+            outcome[it["key"]] = (
+                S_FAILED, "sshd apply did not finish: %s. If the change was "
+                "made, the watchdog on the host restores the previous config "
+                "within %ds; verify the host" % (res.error, watchdog),
+                None, None)
         return outcome
 
     info, complete = parse_apply_output(res.stdout)
-    for i, f in enumerate(paths["files"]):
-        sec = info.get("bk%d" % i)
-        if sec:
-            store.add_file(host, sec.get("file") or f, sec.get("b64"),
-                           sec.get("mode"))
     meta = info.get("meta", {})
 
     if meta.get("result") == "syntax-fail":
@@ -1108,6 +1310,13 @@ def apply_sshd(host, items, cfg, store, watchdog, tree=None,
             % " ".join(meta.get("extra", []))[:300]
         for it in items:
             outcome[it["key"]] = (S_FAILED, detail.strip(), None, None)
+        return outcome
+    if meta.get("result") in ("reload-fail", "backup-fail"):
+        detail = "sshd could not be reloaded; original restored" \
+            if meta["result"] == "reload-fail" else \
+            "could not back up the sshd config on the host; nothing changed"
+        for it in items:
+            outcome[it["key"]] = (S_FAILED, detail, None, None)
         return outcome
     if meta.get("result") != "reloaded" or not complete:
         for it in items:
@@ -1121,8 +1330,7 @@ def apply_sshd(host, items, cfg, store, watchdog, tree=None,
 
     # The probe MUST be a fresh session; the session that made the change
     # proves nothing about whether new logins still work.
-    probe_cfg = clone_cfg(cfg, escalate="none")
-    probe = run_one(parse_target(host), "true", probe_cfg)
+    probe = probe_login(host, cfg)
     if probe.ok:
         # Disarming is not optional: if it fails the watchdog reverts
         # everything a minute from now, so a silent failure here would make
@@ -1133,15 +1341,18 @@ def apply_sshd(host, items, cfg, store, watchdog, tree=None,
             disarm = run_one(parse_target(host),
                              build_sshd_confirm_script(paths), cfg)
         if not disarm.ok:
+            fired = "WATCHDOG-FIRED" in disarm.stdout
+            why = "it had already fired" if fired else disarm.error
+            wait = 5 if fired else watchdog + 15
             say("  !! %s: could not disarm the sshd watchdog (%s). Waiting "
                 "%ds for it to restore the previous config..."
-                % (host, disarm.error, watchdog + 15))
-            time.sleep(watchdog + 15)
+                % (host, why, wait))
+            time.sleep(wait)
             for it in items:
                 outcome[it["key"]] = (
                     S_REVERTED, "changes verified but the watchdog could not "
                     "be disarmed (%s); it restored the previous config. The "
-                    "host is as it was." % disarm.error,
+                    "host is as it was." % why,
                     it.get("observed"), it.get("observed"))
             return outcome
 
@@ -1181,7 +1392,7 @@ def apply_sshd(host, items, cfg, store, watchdog, tree=None,
         "for the on-host watchdog to restore the previous config..."
         % (host, watchdog + 15))
     time.sleep(watchdog + 15)
-    probe2 = run_one(parse_target(host), "true", probe_cfg)
+    probe2 = probe_login(host, cfg)
     if probe2.ok:
         detail = ("connectivity probe failed after reload; watchdog restored "
                   "the previous config (probe error: %s)" % probe.error)
@@ -1200,13 +1411,11 @@ def apply_sshd(host, items, cfg, store, watchdog, tree=None,
 def collect_records(plan, groups, fleet_state, approved, auto, outcomes):
     """Build the final per-item records from plan + decisions + outcomes."""
     records = []
-    gmap = {g["key"]: g for g in groups}
     for h in plan.get("hosts", []):
         host = h["host"]
         st = fleet_state.get(host)
         host_ok = bool(st and st.get("ok"))
         for it in h.get("remediation", []):
-            g = gmap[it["key"]]
             a = it.get("action") or {}
             atype = a.get("type")
             rec = {
@@ -1220,7 +1429,7 @@ def collect_records(plan, groups, fleet_state, approved, auto, outcomes):
             if atype == "manual":
                 rec["status"] = S_MANUAL
                 rec["detail"] = a.get("note") or it.get("caution")
-            elif not g["supported"]:
+            elif atype not in SUPPORTED:
                 rec["status"] = S_UNSUPPORTED
                 rec["detail"] = ("action type %r is not executed by "
                                  "linux-harden %s" % (atype, __version__))
@@ -1275,52 +1484,66 @@ def load_manifest(root, run_id=None):
         return run_id, json.load(fh)
 
 
+def _restore_mode(parts, path):
+    """Shell lines that restore [mode, owner, group] on an already quoted path."""
+    if len(parts) != 3 or not SAFE_MODE.match(parts[0]) or \
+            not all(SAFE_OWNER.match(p.lower()) for p in parts[1:]):
+        return ["rb_fail=1"]
+    cmds = "chmod %s %s && chown %s:%s %s" % (
+        parts[0], path, parts[1], parts[2], path)
+    if parts[0] == "777":
+        # Before 1.2.0 a symlink's own mode was recorded, and chmod would put
+        # it on the file behind the link.
+        cmds = "[ -L %s ] || { %s; }" % (path, cmds)
+    return ["{ %s; } || rb_fail=1" % cmds]
+
+
 def build_rollback_script(entries, backup_dir, run_id, host):
     """Restore a host from manifest entries. Returns (script, touched_sshd)."""
     lines = ["export LC_ALL=C", "rb_fail=0"]
     touched_sshd = False
+    seen = set()
     for e in entries:
-        if e["type"] == "file":
+        kind = e["type"]
+        name = e.get("key") if kind == "sysctl" else e.get("path")
+        # The first entry is the state before the run. Manifests written before
+        # 1.2.0 can hold a second one for the same file.
+        ident = ("file" if kind == "absent_file" else kind, name)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        ok = SAFE_KEY if kind == "sysctl" else SAFE_PATH
+        if not ok.match(name or ""):
+            lines.append("rb_fail=1")
+            continue
+        path = sh_quote(name)
+        if kind == "file":
             local = os.path.join(backup_dir, run_id, e["local"])
             with open(local, "rb") as fh:
                 b64 = base64.b64encode(fh.read()).decode()
-            path = e["path"]
-            if not SAFE_PATH.match(path or ""):
-                continue
             lines.append("printf '%%s' '%s' | base64 -d > %s || rb_fail=1"
-                         % (b64, sh_quote(path)))
+                         % (b64, path))
             if e.get("mode"):
-                parts = str(e["mode"]).split(":")
-                if len(parts) == 3 and re.match(r"^0?[0-7]{3,4}$", parts[0]):
-                    lines.append("chmod %s %s || rb_fail=1"
-                                 % (parts[0], sh_quote(path)))
-                    lines.append("chown %s:%s %s || rb_fail=1"
-                                 % (parts[1], parts[2], sh_quote(path)))
-            if path == SSHD_CONFIG:
+                lines += _restore_mode(str(e["mode"]).split(":"), path)
+            if e.get("sshd") or name.startswith(SSHD_DIR + "/"):
                 touched_sshd = True
-        elif e["type"] == "file_mode":
-            parts = str(e.get("prior", "")).split()
-            path = e.get("path")
-            if len(parts) >= 3 and SAFE_PATH.match(path or "") \
-                    and re.match(r"^0?[0-7]{3,4}$", parts[0]):
-                lines.append("chmod %s %s || rb_fail=1"
-                             % (parts[0], sh_quote(path)))
-                lines.append("chown %s:%s %s || rb_fail=1"
-                             % (parts[1], parts[2], sh_quote(path)))
-        elif e["type"] == "absent_file":
-            path = e.get("path")
-            if SAFE_PATH.match(path or ""):
-                lines.append("rm -f %s || rb_fail=1" % sh_quote(path))
-        elif e["type"] == "sysctl":
-            key, prior = e.get("key"), e.get("prior")
-            if key and SAFE_KEY.match(key) and prior is not None \
-                    and SAFE_VALUE.match(str(prior)):
-                lines.append("sysctl -w '%s=%s' >/dev/null || rb_fail=1"
-                             % (key, prior))
+        elif kind == "file_mode":
+            lines += _restore_mode(str(e.get("prior", "")).split(), path)
+        elif kind == "absent_file":
+            lines.append("rm -f %s || rb_fail=1" % path)
+        elif kind == "sysctl":
+            prior = str(e.get("prior") or "")
+            # Values such as kernel.printk hold several numbers.
+            if not re.match(r"^[A-Za-z0-9_.:@/,\- \t]+\Z", prior):
+                lines.append("rb_fail=1")
+                continue
+            lines.append("sysctl -w %s >/dev/null || rb_fail=1"
+                         % sh_quote("%s=%s" % (name, prior)))
     if touched_sshd:
         lines += [
             "SSHD=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)",
-            'if "$SSHD" -t 2>/dev/null; then %s >/dev/null 2>&1; '
+            'if "$SSHD" -t 2>/dev/null; then %s >/dev/null 2>&1 || '
+            "{ echo 'SSHD-RELOAD-FAILED'; rb_fail=1; }; "
             "else echo 'RESTORED-CONFIG-INVALID'; rb_fail=1; fi"
             % RELOAD_SSHD,
         ]
@@ -1571,15 +1794,18 @@ def preview(plan, groups, echo=say):
             tag = "NOT EXECUTED (%s)" % g["action_type"]
             n_unsup += len(hosts)
         echo("")
-        echo("%-24s %s  %s" % (tag, g["check_id"] or "-", g["title"]))
+        echo("%-24s %s  %s" % (tag, shown(g["check_id"] or "-"),
+                               shown(g["title"])))
         echo("    key: %s   expected: %s%s"
-             % (g["key"], g["expected"],
+             % (shown(g["key"]), shown(g["expected"]),
                 "   DISRUPTIVE" if g["disruptive"] else ""))
+        if g["supported"]:
+            echo("    change: %s" % describe_action(g["action"]))
         if g["caution"]:
-            echo("    caution: %s" % g["caution"])
-        shown = ", ".join(hosts[:6])
+            echo("    caution: %s" % shown(g["caution"]))
+        names = ", ".join(shown(h) for h in hosts[:6])
         more = "" if len(hosts) <= 6 else "  (+%d more)" % (len(hosts) - 6)
-        echo("    hosts (%d): %s%s" % (len(hosts), shown, more))
+        echo("    hosts (%d): %s%s" % (len(hosts), names, more))
     echo("")
     if any(g["action_type"] == "sshd_config" for g in groups):
         echo("")
@@ -1610,10 +1836,12 @@ def restore_host(host, entries, cfg, backup_dir, run_id):
     if "RESTORED-CONFIG-INVALID" in out_lines:
         return False, ("restored sshd_config failed sshd -t; sshd was NOT "
                        "reloaded. Inspect the host.")
+    if "SSHD-RELOAD-FAILED" in out_lines:
+        return False, ("files restored but sshd could not be reloaded; it "
+                       "still runs with the settings from before the rollback")
     ok = "ROLLBACK-OK" in out_lines
     if touched_sshd and ok:
-        probe = run_one(parse_target(host), "true",
-                        clone_cfg(cfg, escalate="none"))
+        probe = probe_login(host, cfg)
         if not probe.ok:
             return False, ("files restored but connectivity probe failed "
                            "after sshd reload: %s — investigate immediately"
@@ -1654,7 +1882,10 @@ def do_rollback(args):
                 for h, e in hosts.items()}
         for fut in cf.as_completed(futs):
             host = futs[fut]
-            ok, err = fut.result()
+            try:
+                ok, err = fut.result()
+            except Exception as e:  # noqa: BLE001 - finish the other hosts
+                ok, err = False, "%s: %s" % (type(e).__name__, e)
             if ok:
                 say("  restored %s" % host)
             else:
@@ -1817,7 +2048,14 @@ def main(argv=None):
                     for host, items in to_apply.items()}
             for fut in cf.as_completed(futs):
                 host = futs[fut]
-                outcomes[host] = fut.result()
+                try:
+                    outcomes[host] = fut.result()
+                except Exception as e:  # noqa: BLE001 - finish the other hosts
+                    outcomes[host] = {
+                        it["key"]: (S_FAILED, "%s: %s; state unknown, verify "
+                                    "this host" % (type(e).__name__, e),
+                                    None, None)
+                        for it in to_apply[host]}
                 good = sum(1 for s, *_ in outcomes[host].values()
                            if s == S_APPLIED)
                 say("  %s: %d/%d applied" % (host, good,

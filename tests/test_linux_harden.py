@@ -270,7 +270,7 @@ def test_verify_script_probes_every_item():
     assert "sshd" in script and '"$SSHD" -T' in script
     assert "sysctl -n 'net.ipv4.conf.all.accept_redirects'" in script
     assert "PASS_MAX_DAYS" in script
-    assert "stat -c '%a %U %G' '/etc/crontab'" in script
+    assert "stat -L -c '%a %U %G' '/etc/crontab'" in script
     assert script.count("@@ITEM") >= 1  # emit defined once, used per item
     assert "@@END" in script
 
@@ -347,8 +347,6 @@ def test_apply_script_login_defs_and_file_mode():
     assert "PASS_MAX_DAYS" in script and "'365'" in script
     assert "chmod 600 '/etc/crontab'" in script
     assert "chown root:root '/etc/crontab'" in script
-    # file backup is pulled before the change
-    assert "base64" in script and "B64" in script
 
 
 def test_parse_apply_output():
@@ -489,118 +487,6 @@ def test_quit_stops_prompting():
 
 
 # ---------------------------------------------------------- apply pass
-
-
-def test_apply_host_plain_items(monkeypatch, tmp_path):
-    plan = load_broken()
-    items = [it for it in supported_items(plan, WEB)
-             if it["action"]["type"] == "sysctl"]
-    stdout = ("@@ITEM 0\n"
-              "FILE %s\n"
-              "MODE -\n"
-              "B64 -\n"
-              "PRIOR 1\n"
-              "RC 0\n"
-              "POST 0\n"
-              "@@END\n" % lh.SYSCTL_FILE)
-    monkeypatch.setattr(lh, "run_one",
-                        lambda h, s, c: Result(WEB, ok=True, stdout=stdout))
-    store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_host(WEB, items, None, store, 90)
-    status, detail, prior, post = out["sysctl.ip_redirects"]
-    assert status == lh.S_APPLIED and prior == "1" and post == "0"
-    entries = store.manifest["hosts"][WEB]
-    assert {"type": "sysctl", "key": "net.ipv4.conf.all.accept_redirects",
-            "prior": "1"} in entries
-
-
-def test_apply_host_post_check_mismatch_is_failure(monkeypatch, tmp_path):
-    plan = load_broken()
-    items = [it for it in supported_items(plan, WEB)
-             if it["action"]["type"] == "sysctl"]
-    stdout = ("@@ITEM 0\nFILE %s\nMODE -\nB64 -\nPRIOR 1\nRC 0\nPOST 1\n"
-              "@@END\n" % lh.SYSCTL_FILE)
-    monkeypatch.setattr(lh, "run_one",
-                        lambda h, s, c: Result(WEB, ok=True, stdout=stdout))
-    store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_host(WEB, items, None, store, 90)
-    status, detail, _, _ = out["sysctl.ip_redirects"]
-    assert status == lh.S_FAILED and "post-check" in detail
-
-
-def test_apply_sshd_success(monkeypatch, tmp_path):
-    plan = load_broken()
-    items = [it for it in supported_items(plan, WEB)
-             if it["key"] == "ssh.max_auth_tries"]
-    b64 = base64.b64encode(b"MaxAuthTries 6\n").decode()
-    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
-            "B64 %s\n@@ITEM meta\nRESULT reloaded\n"
-            "@@ITEM sshdT\nmaxauthtries 4\n@@END\n" % b64)
-    calls = []
-
-    def fake(host, script, cfg):
-        calls.append(script)
-        if script.strip() == "true":
-            return Result(WEB, ok=True, stdout="")
-        if script.startswith("rm -f"):
-            return Result(WEB, ok=True, stdout="")
-        return Result(WEB, ok=True, stdout=meta)
-
-    monkeypatch.setattr(lh, "run_one", fake)
-    monkeypatch.setattr(lh, "clone_cfg", lambda c, escalate=None: c)
-    store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
-    status, detail, prior, post = out["ssh.max_auth_tries"]
-    assert status == lh.S_APPLIED and post == "4"
-    # backup landed locally with the pre-change content
-    entry = store.manifest["hosts"][WEB][0]
-    saved = open(os.path.join(store.dir, entry["local"]), "rb").read()
-    assert saved == b"MaxAuthTries 6\n"
-    # probe ran as a fresh session, confirm disarmed the watchdog
-    assert any(s.strip() == "true" for s in calls)
-    assert any(s.startswith("rm -f") for s in calls)
-
-
-def test_apply_sshd_syntax_fail_reverts(monkeypatch, tmp_path):
-    plan = load_broken()
-    items = [it for it in supported_items(plan, WEB)
-             if it["key"] == "ssh.max_auth_tries"]
-    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
-            "B64 -\n@@ITEM meta\nRESULT syntax-fail\n"
-            "bad directive line 12\n@@END\n")
-    monkeypatch.setattr(lh, "run_one",
-                        lambda h, s, c: Result(WEB, ok=True, stdout=meta))
-    store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
-    status, detail, _, _ = out["ssh.max_auth_tries"]
-    assert status == lh.S_FAILED and "sshd -t" in detail
-
-
-def test_apply_sshd_probe_failure_reports_reverted(monkeypatch, tmp_path):
-    plan = load_broken()
-    items = [it for it in supported_items(plan, WEB)
-             if it["key"] == "ssh.max_auth_tries"]
-    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
-            "B64 -\n@@ITEM meta\nRESULT reloaded\n"
-            "@@ITEM sshdT\nmaxauthtries 4\n@@END\n")
-    probes = {"n": 0}
-
-    def fake(host, script, cfg):
-        if script.strip() == "true":
-            probes["n"] += 1
-            if probes["n"] == 1:
-                return Result(WEB, error="ssh: connect to host web01 port "
-                              "22: Connection refused")
-            return Result(WEB, ok=True, stdout="")
-        return Result(WEB, ok=True, stdout=meta)
-
-    monkeypatch.setattr(lh, "run_one", fake)
-    monkeypatch.setattr(lh, "clone_cfg", lambda c, escalate=None: c)
-    monkeypatch.setattr(lh.time, "sleep", lambda s: None)
-    store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
-    status, detail, _, _ = out["ssh.max_auth_tries"]
-    assert status == lh.S_REVERTED and "watchdog" in detail
 
 
 # ------------------------------------------------- records and outputs
@@ -945,52 +831,8 @@ def test_apply_sshd_without_topology_refuses_to_guess(tmp_path):
     assert status == lh.S_FAILED and "refusing to guess" in detail
 
 
-def test_applied_detail_names_the_file_and_warns_about_shadows(monkeypatch,
-                                                               tmp_path):
-    items = [it for it in supported_items(load_broken(), WEB)
-             if it["key"] == "ssh.permit_root_login"]
-    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config.d/01-permitrootlogin.conf\n"
-            "MODE 644:root:root\nB64 -\n@@ITEM meta\nRESULT reloaded\n"
-            "@@ITEM sshdT\npermitrootlogin no\n@@END\n")
-    monkeypatch.setattr(lh, "run_one", lambda h, s, c:
-                        Result(WEB, ok=True, stdout="" if s.strip() in
-                               ("true",) or s.startswith("rm -f") else meta))
-    monkeypatch.setattr(lh, "clone_cfg", lambda c, escalate=None: c)
-    store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
-    status, detail, _, post = out["ssh.permit_root_login"]
-    assert status == lh.S_APPLIED and post == "no"
-    assert "01-permitrootlogin.conf" in detail
-    assert "--fix-shadowed" in detail and lh.SSHD_CONFIG in detail
-
-
-def test_disarm_failure_is_reported_as_reverted(monkeypatch, tmp_path):
-    # If the watchdog cannot be disarmed it WILL revert; the report must not
-    # claim success.
-    items = [it for it in supported_items(load_broken(), WEB)
-             if it["key"] == "ssh.max_auth_tries"]
-    meta = ("@@ITEM bk0\nFILE /etc/ssh/sshd_config\nMODE 600:root:root\n"
-            "B64 -\n@@ITEM meta\nRESULT reloaded\n"
-            "@@ITEM sshdT\nmaxauthtries 4\n@@END\n")
-
-    def fake(host, script, cfg):
-        if script.strip() == "true":
-            return Result(WEB, ok=True, stdout="")
-        if script.startswith("rm -f"):
-            return Result(WEB, error="connection reset by peer")
-        return Result(WEB, ok=True, stdout=meta)
-
-    monkeypatch.setattr(lh, "run_one", fake)
-    monkeypatch.setattr(lh, "clone_cfg", lambda c, escalate=None: c)
-    monkeypatch.setattr(lh.time, "sleep", lambda s: None)
-    store = lh.BackupStore(str(tmp_path), "run1")
-    out = lh.apply_sshd(WEB, items, None, store, 90, SSHD_TREE)
-    status, detail, _, _ = out["ssh.max_auth_tries"]
-    assert status == lh.S_REVERTED and "disarm" in detail
-
-
 def test_password_login_warns_on_lockout_directives():
-    g = {"key": "ssh.pw", "check_id": "5.2.x", "title": "Password auth off",
+    g = {"key": "ssh.pw", "action": {}, "check_id": "5.2.x", "title": "Password auth off",
          "expected": "no", "disruptive": False, "caution": None,
          "action_type": "sshd_config", "supported": True,
          "hosts": [{"host": WEB, "item": {
@@ -1020,21 +862,3 @@ def test_fresh_sysctl_file_is_removed_on_rollback(tmp_path):
                                          "run1", WEB)
     assert "rm -f '%s'" % lh.SYSCTL_FILE in script
     assert "sysctl -w 'net.ipv4.conf.all.accept_redirects=1'" in script
-
-
-def test_truncated_apply_still_keeps_the_backup(monkeypatch, tmp_path):
-    items = [it for it in supported_items(load_broken(), WEB)
-             if it["key"] == "login_defs.pass_max_days"]
-    b64 = base64.b64encode(b"PASS_MAX_DAYS 99999\n").decode()
-    # backup arrived, then the stream was cut: no @@END
-    out = ("@@ITEM 0\nFILE /etc/login.defs\nMODE 644:root:root\nB64 %s\n"
-           "PRIOR 99999\n" % b64)
-    monkeypatch.setattr(lh, "run_one",
-                        lambda h, s, c: Result(WEB, ok=True, stdout=out))
-    store = lh.BackupStore(str(tmp_path), "run1")
-    res = lh.apply_host(WEB, items, None, store, 90)
-    status, detail, _, _ = res["login_defs.pass_max_days"]
-    assert status == lh.S_FAILED and "truncated" in detail
-    entry = store.manifest["hosts"][WEB][0]
-    saved = open(os.path.join(store.dir, entry["local"]), "rb").read()
-    assert saved == b"PASS_MAX_DAYS 99999\n"

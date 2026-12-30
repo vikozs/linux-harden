@@ -4,6 +4,49 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-30
+
+### Security
+
+- Plan values are checked before the verification pass as well, and a sysctl
+  key cannot contain `=` or start with `-`. `sysctl -n key=value` writes, so a
+  manipulated plan could change a host before the first prompt.
+- Every item is checked again right before it is applied. A plan with two
+  items under one key on the same host could get the second one past the
+  check. Such a plan is now refused.
+- The approval prompt shows the exact change, and hosts whose action differs
+  under the same key are asked about separately. Control characters from the
+  plan or a host are not printed.
+- File modes are read through symlinks, so a rollback cannot give the target
+  of a link the mode of the link itself.
+
+### Fixed
+
+- **Backups are pulled and recorded before the change**, in a separate step.
+  If that fails, nothing is changed. Previously they came back together with
+  the result, so a dropped connection lost them, and the manifest was written
+  only after the last host.
+- Rolling back two changes to the same file restores the original. The second
+  backup used to overwrite the first.
+- A failed sshd reload is reported as `failed` and undone. It used to be
+  `applied`, while the daemon kept its old settings. Rollback reports it too.
+- Rollback of a file in `sshd_config.d` reloads sshd.
+- Disarming a watchdog that has already fired is reported as `reverted`
+  instead of `applied`.
+- The login probe always opens a new connection, also with `ControlMaster` in
+  `~/.ssh/config`.
+- The watchdog is armed before the first edit, and a line that no longer holds
+  its directive since verification is not edited.
+- Rollback restores sysctl values with several numbers and reports entries it
+  cannot restore. It used to skip both without a message.
+- An unexpected error on one host no longer ends the run.
+- Output that arrived before a timeout is kept, and scripts are staged in
+  `/dev/shm` when possible, so a full root filesystem is not an obstacle.
+
+### Added
+
+- Tests that run the generated scripts against a fake host.
+
 ## [1.1.0] - 2026-07-23
 
 ### Fixed

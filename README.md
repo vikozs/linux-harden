@@ -52,8 +52,9 @@ first, and `--rollback` restores it.
 - **Re-verification before applying.** A host whose current value no longer
   matches what the audit observed is flagged as drifted and confirmed per
   host. A value that cannot be read is skipped, never guessed.
-- **Local backups + rollback.** Every file is pulled to your machine before
-  it is modified. `--rollback` restores the previous state.
+- **Local backups + rollback.** Every file is copied to your machine and
+  recorded in the manifest before it is modified. If that fails, the host is
+  not changed. `--rollback` restores the previous state.
 - **The sshd guard.** See [below](#the-sshd-guard). A bad sshd change reverts
   itself even if you lose the connection.
 - **Untrusted input treated as untrusted.** Plan values originate from
@@ -92,6 +93,7 @@ value. The approval prompt shows where the edit will land before you approve:
 ```
 [2/5] 5.2.1  SSH: root login disabled
       key: ssh.permit_root_login   action: sshd_config   expected: no   DISRUPTIVE
+      change: sshd: PermitRootLogin no
       CAUTION: Verify a sudo-capable non-root account can log in first.
         web01.example.com   observed: yes  -> /etc/ssh/sshd_config.d/01-permitrootlogin.conf:2  SHADOWS /etc/ssh/sshd_config:4 (left as-is; --fix-shadowed)
 ```
@@ -170,12 +172,15 @@ One prompt per check, fleet-wide:
 ```
 [3/5] 5.2.4  SSH: MaxAuthTries <= 4
       key: ssh.max_auth_tries   action: sshd_config   expected: 4
+      change: sshd: MaxAuthTries 4
         web01.example.com                        observed: 6
         app02.example.com                        observed: 8
         db01.example.com                         already_compliant (current value '4')
   Apply to 2 host(s)? [y]es / [N]o / [s]elect hosts / [q]uit:
 ```
 
+- `change` is the exact action. Hosts whose plan has a different action under
+  the same key get their own prompt.
 - `y` applies to every listed candidate host, `s` asks per host, `q` skips
   the rest of the checks.
 - The default is always no.
@@ -190,14 +195,15 @@ Changing sshd over ssh can lock you out. Every `sshd_config` change runs
 under a three-layer guard:
 
 1. The old config is backed up (locally and on the host), the edit is made,
-   and `sshd -t` validates it. A syntax failure restores the old config and
-   nothing is reloaded.
-2. A watchdog is armed on the host, then sshd is **reloaded** (never
+   and `sshd -t` validates it. A syntax failure or a failed reload restores
+   the old config.
+2. A watchdog is armed on the host before the edit, then sshd is **reloaded** (never
    restarted; existing sessions survive). If the watchdog is not disarmed
    within `--watchdog` seconds (default 90), it restores the old config and
    reloads again, by itself, with no working connection required.
-3. The controller opens a **fresh SSH session** to the host. Only if that
-   succeeds is the watchdog disarmed. The session that made the change proves
+3. The controller opens a **fresh SSH session** to the host, never one that
+   `ControlMaster` keeps open. Only if that succeeds is the watchdog disarmed,
+   and a watchdog that has already fired is reported as `reverted`. The session that made the change proves
    nothing about whether new logins still work.
 
 If the probe fails, the tool waits out the watchdog, confirms the host came
@@ -224,8 +230,9 @@ python3 linux_harden.py --rollback 20260717-143012
 ```
 
 Rollback shows what it will restore, asks for confirmation, restores files,
-modes and sysctl values, and if `sshd_config` was involved it runs `sshd -t`
-before reloading and probes connectivity after.
+modes and sysctl values, and if any sshd file was involved it runs `sshd -t`
+before reloading and probes connectivity after. The manifest is written before
+each change, so an interrupted run can be rolled back too.
 
 ## Outputs
 
